@@ -162,19 +162,28 @@ def _handle_verify_env(args: argparse.Namespace) -> int:
     try:
         _load_optional_config(args.config)
         result = cuda.verify_env(
+            backend=args.backend,
             python_executable=args.python,
             cuda_venv=args.cuda_venv,
+            mps_venv=args.mps_venv,
             qwen3_tts_repo=args.qwen3_tts_repo,
         )
     except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    print(
-        f"Verified CUDA env: python={result.python_version} torch={result.torch_version} "
-        f"cuda={result.cuda_version or 'unknown'} qwen_tts={result.qwen_tts_version} "
-        f"gpu={result.gpu_name} ({result.vram_gb:.2f} GiB)"
-    )
+    if result.backend == "mps":
+        print(
+            f"Verified MPS env: python={result.python_version} torch={result.torch_version} "
+            f"qwen_tts={result.qwen_tts_version} "
+            f"device={result.gpu_name} ({result.vram_gb:.2f} GiB unified)"
+        )
+    else:
+        print(
+            f"Verified CUDA env: python={result.python_version} torch={result.torch_version} "
+            f"cuda={result.cuda_version or 'unknown'} qwen_tts={result.qwen_tts_version} "
+            f"gpu={result.gpu_name} ({result.vram_gb:.2f} GiB)"
+        )
     return 0
 
 
@@ -187,8 +196,10 @@ def _handle_prepare(args: argparse.Namespace) -> int:
             config=config,
             tokenizer_model=args.tokenizer_model,
             device=args.device,
+            backend=args.backend,
             python_executable=args.python,
             cuda_venv=args.cuda_venv,
+            mps_venv=args.mps_venv,
             qwen3_tts_repo=args.qwen3_tts_repo,
         )
     except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
@@ -212,8 +223,10 @@ def _handle_train(args: argparse.Namespace) -> int:
             lr=args.lr,
             num_epochs=args.num_epochs,
             extra_args=tuple(args.extra_arg or ()),
+            backend=args.backend,
             python_executable=args.python,
             cuda_venv=args.cuda_venv,
+            mps_venv=args.mps_venv,
             qwen3_tts_repo=args.qwen3_tts_repo,
         )
     except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
@@ -240,8 +253,10 @@ def _handle_eval_epochs(args: argparse.Namespace) -> int:
             language=args.language,
             device=args.device,
             dtype=args.dtype,
+            backend=args.backend,
             python_executable=args.python,
             cuda_venv=args.cuda_venv,
+            mps_venv=args.mps_venv,
         )
     except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -314,16 +329,28 @@ def _add_cuda_env_flags(parser: argparse.ArgumentParser, *, include_repo: bool =
         help="Optional path to voice.toml configuration file.",
     )
     parser.add_argument(
+        "--backend",
+        choices=("auto", "cuda", "mps"),
+        default="auto",
+        help="Training backend: auto, cuda, or mps (default: auto).",
+    )
+    parser.add_argument(
         "--cuda-venv",
         type=Path,
         default=None,
         help="Path to the isolated CUDA virtual environment (default: CUDA_VENV or .venv-cuda).",
     )
     parser.add_argument(
+        "--mps-venv",
+        type=Path,
+        default=None,
+        help="Path to the isolated MPS virtual environment (default: MPS_VENV or .venv-mps).",
+    )
+    parser.add_argument(
         "--python",
         type=str,
         default=None,
-        help="Explicit Python executable path inside the CUDA environment.",
+        help="Explicit Python executable path inside the training environment.",
     )
     if include_repo:
         parser.add_argument(
@@ -530,7 +557,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify_parser = subparsers.add_parser(
         "verify-env",
-        help="Verify CUDA 12.8 virtual environment, PyTorch, qwen-tts, and Qwen3-TTS scripts.",
+        help=(
+            "Verify CUDA or Apple Silicon MPS virtual environment, "
+            "PyTorch, qwen-tts, and Qwen3-TTS scripts."
+        ),
     )
     _add_cuda_env_flags(verify_parser, include_repo=True)
     verify_parser.set_defaults(handler=_handle_verify_env)
@@ -560,15 +590,18 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_parser.add_argument(
         "--device",
         type=str,
-        default=cuda.DEFAULT_DEVICE,
-        help=f"Target PyTorch device for tokenizer encoding (default: {cuda.DEFAULT_DEVICE}).",
+        default=None,
+        help=(
+            "Target PyTorch device for tokenizer encoding "
+            f"(default: {cuda.DEFAULT_MPS_DEVICE} for mps, {cuda.DEFAULT_DEVICE} for cuda)."
+        ),
     )
     _add_cuda_env_flags(prepare_parser, include_repo=True)
     prepare_parser.set_defaults(handler=_handle_prepare)
 
     train_parser = subparsers.add_parser(
         "train",
-        help="Launch QwenLM/Qwen3-TTS sft_12hz.py fine-tuning in the CUDA environment.",
+        help="Launch QwenLM/Qwen3-TTS sft_12hz.py fine-tuning in the CUDA or MPS environment.",
     )
     train_parser.add_argument(
         "--train-jsonl",
@@ -661,8 +694,11 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--device",
         type=str,
-        default=cuda.DEFAULT_DEVICE,
-        help=f"Torch device map (default: {cuda.DEFAULT_DEVICE}).",
+        default=None,
+        help=(
+            "Torch device map "
+            f"(default: {cuda.DEFAULT_MPS_DEVICE} for mps, {cuda.DEFAULT_DEVICE} for cuda)."
+        ),
     )
     eval_parser.add_argument(
         "--dtype",

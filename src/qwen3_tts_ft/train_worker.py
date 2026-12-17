@@ -249,6 +249,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     restore_from_pretrained: Callable[[], None] | None = None
     restore_accelerator_init: Callable[[], None] | None = None
 
+    if sys.platform == "darwin":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
     try:
         sys.path.insert(0, script_dir)
         sys.argv = [str(resolved_script), *resolved_args]

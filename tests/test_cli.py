@@ -531,6 +531,175 @@ def test_cli_eval_epochs_loads_config_and_handles_errors(
     assert "no checkpoints found" in capsys.readouterr().err
 
 
+def test_cli_mps_backend_and_mps_venv_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mps_venv = tmp_path / ".venv-mps"
+    verify_calls: list[dict[str, object]] = []
+
+    def _fake_verify_env(**kwargs: object) -> cuda.EnvVerifyResult:
+        verify_calls.append(dict(kwargs))
+        return cuda.EnvVerifyResult(
+            python_executable=str(mps_venv / "bin" / "python"),
+            python_version="3.12.8",
+            torch_version="2.16.0",
+            cuda_version=None,
+            qwen_tts_version="0.1.1",
+            gpu_name="Apple M5 Max",
+            vram_gb=128.0,
+            device_count=1,
+            matmul_ok=True,
+            prepare_script=tmp_path / "prepare_data.py",
+            train_script=tmp_path / "sft_12hz.py",
+            backend="mps",
+        )
+
+    monkeypatch.setattr(cuda, "verify_env", _fake_verify_env)
+    assert main(["verify-env", "--backend", "mps", "--mps-venv", str(mps_venv)]) == 0
+    assert verify_calls[-1]["backend"] == "mps"
+    assert verify_calls[-1]["mps_venv"] == mps_venv
+    verify_out = capsys.readouterr().out
+    assert "Verified MPS env:" in verify_out
+    assert "Apple M5 Max" in verify_out
+    assert "128.00 GiB unified" in verify_out
+
+    assert main(["verify-env"]) == 0
+    assert verify_calls[-1]["backend"] == "auto"
+    assert verify_calls[-1]["mps_venv"] is None
+
+    in_jsonl = tmp_path / "raw.jsonl"
+    out_jsonl = tmp_path / "codes.jsonl"
+    prep_calls: list[dict[str, object]] = []
+
+    def _fake_prepare(
+        input_jsonl: Path,
+        output_jsonl: Path,
+        **kwargs: object,
+    ) -> cuda.PrepareResult:
+        prep_calls.append(dict(kwargs))
+        return cuda.PrepareResult(
+            input_jsonl=input_jsonl,
+            output_jsonl=output_jsonl,
+            record_count=2,
+            tokenizer_model="Qwen/Qwen3-TTS-Tokenizer-12Hz",
+            device="mps",
+            command=("python", "prepare_data.py"),
+        )
+
+    monkeypatch.setattr(cuda, "prepare_dataset", _fake_prepare)
+    assert (
+        main(
+            [
+                "prepare",
+                "--input-jsonl",
+                str(in_jsonl),
+                "--output-jsonl",
+                str(out_jsonl),
+                "--backend",
+                "mps",
+                "--mps-venv",
+                str(mps_venv),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert prep_calls[-1]["backend"] == "mps"
+    assert prep_calls[-1]["mps_venv"] == mps_venv
+    assert prep_calls[-1]["device"] is None
+
+    train_calls: list[dict[str, object]] = []
+
+    def _fake_train(
+        train_path: Path,
+        output_model_path: Path,
+        **kwargs: object,
+    ) -> cuda.TrainResult:
+        train_calls.append(dict(kwargs))
+        return cuda.TrainResult(
+            train_jsonl=train_path,
+            output_model_path=output_model_path,
+            metadata_path=output_model_path / "run_metadata.json",
+            speaker_name="mps_voice",
+            init_model_path="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            batch_size=2,
+            learning_rate=2e-6,
+            num_epochs=5,
+            command=("python", "sft_12hz.py"),
+            exit_code=0,
+        )
+
+    monkeypatch.setattr(cuda, "train_model", _fake_train)
+    assert (
+        main(
+            [
+                "train",
+                "--train-jsonl",
+                str(out_jsonl),
+                "--output-model-path",
+                str(tmp_path / "ckpts"),
+                "--speaker",
+                "mps_voice",
+                "--backend",
+                "mps",
+                "--mps-venv",
+                str(mps_venv),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert train_calls[-1]["backend"] == "mps"
+    assert train_calls[-1]["mps_venv"] == mps_venv
+
+    eval_calls: list[dict[str, object]] = []
+
+    def _fake_eval(
+        checkpoints_dir: Path,
+        eval_output_dir: Path,
+        **kwargs: object,
+    ) -> cuda.EvalEpochsResult:
+        eval_calls.append(dict(kwargs))
+        return cuda.EvalEpochsResult(
+            checkpoints_dir=checkpoints_dir,
+            eval_output_dir=eval_output_dir,
+            report_path=eval_output_dir / "eval_report.json",
+            speaker_name="mps_voice",
+            prompts=("Prompt one",),
+            epochs=(),
+        )
+
+    monkeypatch.setattr(cuda, "eval_epochs", _fake_eval)
+    assert (
+        main(
+            [
+                "eval-epochs",
+                "--checkpoints-dir",
+                str(tmp_path / "ckpts"),
+                "--output-dir",
+                str(tmp_path / "evals"),
+                "--speaker",
+                "mps_voice",
+                "--backend",
+                "mps",
+                "--mps-venv",
+                str(mps_venv),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert eval_calls[-1]["backend"] == "mps"
+    assert eval_calls[-1]["mps_venv"] == mps_venv
+    assert eval_calls[-1]["device"] is None
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["verify-env", "--backend", "rocm"])
+    assert exc_info.value.code != 0
+
+
 class _CliFakeRunner:
     def __init__(self, *, fail_exit: int | None = None) -> None:
         self.calls: list[tuple[str, ...]] = []

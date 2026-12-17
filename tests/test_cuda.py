@@ -26,6 +26,7 @@ from qwen3_tts_ft.config import DEFAULT_BASE_MODEL, DEFAULT_TOKENIZER_MODEL
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SETUP_CUDA_SH = REPO_ROOT / "scripts" / "setup-cuda.sh"
+SETUP_MPS_SH = REPO_ROOT / "scripts" / "setup-mps.sh"
 
 
 class FakeRunner:
@@ -37,6 +38,7 @@ class FakeRunner:
     ) -> None:
         self._handler = handler
         self.calls: list[tuple[tuple[str, ...], bool]] = []
+        self.envs: list[dict[str, str] | None] = []
 
     def run(
         self,
@@ -47,9 +49,10 @@ class FakeRunner:
         check: bool = True,
         timeout: float | None = None,
     ) -> CommandResult:
-        del cwd, env, timeout
+        del cwd, timeout
         argv = tuple(args)
         self.calls.append((argv, check))
+        self.envs.append(dict(env) if env is not None else None)
         result = self._handler(argv, check)
         if check and result.returncode != 0:
             raise CommandExecutionError(result)
@@ -1642,3 +1645,573 @@ def test_train_worker_accelerator_fallback_handles_missing_and_transitive_import
     assert _FakeQwenModel.__dict__["from_pretrained"] is original_from_pretrained
     assert sys.argv == sentinel_argv
     assert sys.path == original_path
+
+
+def _valid_mps_probe_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "backend": "mps",
+        "python_version": "3.12.8",
+        "python_version_info": [3, 12],
+        "torch_available": True,
+        "torch_version": "2.16.0",
+        "cuda_version": None,
+        "qwen_tts_available": True,
+        "qwen_tts_version": "0.1.1",
+        "mps_available": True,
+        "mps_built": True,
+        "device_count": 1,
+        "gpu_name": "Apple M5 Max",
+        "vram_gb": 128.0,
+        "matmul_ok": True,
+        "error": None,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_setup_mps_script_syntax_executable_help_and_no_personal_paths() -> None:
+    assert SETUP_MPS_SH.is_file()
+    assert os.access(SETUP_MPS_SH, os.X_OK)
+
+    content = SETUP_MPS_SH.read_text(encoding="utf-8")
+    assert "/Users/" not in content
+    assert "/home/" not in content
+
+    syntax_check = subprocess.run(
+        ["bash", "-n", str(SETUP_MPS_SH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax_check.returncode == 0, syntax_check.stderr
+
+    help_res = subprocess.run(
+        ["bash", str(SETUP_MPS_SH), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_res.returncode == 0, help_res.stderr
+    assert "MPS_VENV" in help_res.stdout
+    assert "MPS_PYTHON" in help_res.stdout
+
+
+def test_setup_mps_dry_run_defaults_overrides_and_unknown_flag(tmp_path: Path) -> None:
+    dry_default = subprocess.run(
+        ["bash", str(SETUP_MPS_SH), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_default.returncode == 0, dry_default.stderr
+    out = dry_default.stdout
+    assert "/Users/" not in out
+    assert "/home/" not in out
+    assert ".venv-mps" in out
+    assert "--index-url" not in out
+    assert "cu128" not in out
+    assert "download.pytorch.org/whl" not in out
+    assert "https://github.com/QwenLM/Qwen3-TTS.git" in out
+    assert "vendor/Qwen3-TTS" in out
+    assert "finetuning/prepare_data.py" in out
+    assert "finetuning/sft_12hz.py" in out
+
+    torch_lines = [
+        line for line in out.splitlines() if "uv pip install" in line and "torch" in line.split()
+    ]
+    assert len(torch_lines) == 1
+    assert set(["torch", "torchvision", "torchaudio"]).issubset(torch_lines[0].split())
+
+    pip_qwen_lines = [
+        line
+        for line in out.splitlines()
+        if "uv pip install" in line and "qwen-tts" in line and "accelerate" in line
+    ]
+    assert len(pip_qwen_lines) == 1
+    for pkg in ("qwen-tts", "accelerate", "tensorboard", "soundfile", "safetensors", "numpy"):
+        assert pkg in pip_qwen_lines[0].split()
+
+    editable_lines = [
+        line for line in out.splitlines() if "uv pip install" in line and "--no-deps" in line
+    ]
+    assert len(editable_lines) == 1
+    assert "-e" in editable_lines[0].split()
+
+    custom_venv = tmp_path / "custom-mps-venv"
+    custom_repo = tmp_path / "custom-qwen-repo"
+    env = dict(os.environ)
+    env.update(
+        {
+            "MPS_VENV": str(custom_venv),
+            "MPS_PYTHON": "3.13",
+            "QWEN3_TTS_REPO_DIR": str(custom_repo),
+            "QWEN3_TTS_REF": "v2.0.0",
+            "QWEN3_TTS_REPO_URL": "https://git.example.invalid/Qwen3-TTS.git",
+        }
+    )
+    dry_override = subprocess.run(
+        ["bash", str(SETUP_MPS_SH), "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_override.returncode == 0, dry_override.stderr
+    assert str(custom_venv) in dry_override.stdout
+    assert str(custom_venv / "bin" / "python") in dry_override.stdout
+    assert "3.13" in dry_override.stdout
+    assert str(custom_repo) in dry_override.stdout
+    assert "v2.0.0" in dry_override.stdout
+    assert "https://git.example.invalid/Qwen3-TTS.git" in dry_override.stdout
+    assert not custom_venv.exists()
+    assert not custom_repo.exists()
+
+    bad_arg = subprocess.run(
+        ["bash", str(SETUP_MPS_SH), "--unknown-flag"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_arg.returncode != 0
+    assert "unknown argument" in bad_arg.stderr
+
+
+def test_resolve_backend_precedence_and_fail_closed_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CUDA_VENV", raising=False)
+    monkeypatch.delenv("MPS_VENV", raising=False)
+
+    assert Path(".venv-mps") == cuda.DEFAULT_MPS_VENV
+    assert str(cuda.DEFAULT_MPS_DEVICE) == "mps"
+
+    with pytest.raises(cuda.CudaPipelineError, match="Unsupported backend"):
+        cuda.resolve_backend("rocm")
+    with pytest.raises(cuda.CudaPipelineError, match="Unsupported backend"):
+        cuda.resolve_backend(123)  # type: ignore[arg-type]
+
+    assert cuda.resolve_backend("cuda") == "cuda"
+    assert cuda.resolve_backend("mps") == "mps"
+    assert cuda.resolve_backend("  MPS ") == "mps"
+
+    with pytest.raises(cuda.CudaPipelineError, match="Conflicting"):
+        cuda.resolve_backend("auto", cuda_venv=tmp_path / "c", mps_venv=tmp_path / "m")
+
+    assert cuda.resolve_backend("auto", mps_venv=tmp_path / "m") == "mps"
+    assert cuda.resolve_backend("auto", cuda_venv=tmp_path / "c") == "cuda"
+
+    monkeypatch.setenv("MPS_VENV", str(tmp_path / "env-mps"))
+    assert cuda.resolve_backend("auto") == "mps"
+    monkeypatch.delenv("MPS_VENV")
+
+    monkeypatch.setenv("CUDA_VENV", str(tmp_path / "env-cuda"))
+    assert cuda.resolve_backend("auto") == "cuda"
+    monkeypatch.delenv("CUDA_VENV")
+
+    monkeypatch.setattr(cuda.sys, "platform", "darwin")
+    monkeypatch.setattr(cuda.platform, "machine", lambda: "arm64")
+    assert cuda.resolve_backend("auto") == "mps"
+
+    (tmp_path / ".venv-cuda").mkdir()
+    assert cuda.resolve_backend("auto") == "cuda"
+
+    (tmp_path / ".venv-mps").mkdir()
+    assert cuda.resolve_backend("auto") == "mps"
+
+    monkeypatch.setattr(cuda.sys, "platform", "linux")
+    monkeypatch.setattr(cuda.platform, "machine", lambda: "x86_64")
+    assert cuda.resolve_backend("auto") == "cuda"
+
+
+def test_mps_probe_script_redirects_stdout_and_reports_mps_fields(tmp_path: Path) -> None:
+    fake_site = tmp_path / "fake_mps_site"
+    fake_site.mkdir()
+    (fake_site / "torch.py").write_text(
+        """
+import types
+
+print("noisy mps torch stdout warning")
+__version__ = "2.16.0"
+bfloat16 = "bf16"
+
+
+class _FakeTensor:
+    def __init__(self, shape):
+        self.shape = shape
+
+    def __matmul__(self, _other):
+        return _FakeTensor((16, 16))
+
+
+class _MpsBackend:
+    @staticmethod
+    def is_built():
+        return True
+
+    @staticmethod
+    def is_available():
+        print("noisy mps init stdout")
+        return True
+
+
+class _Mps:
+    @staticmethod
+    def synchronize():
+        return None
+
+    @staticmethod
+    def recommended_max_memory():
+        return 64 * (1024 ** 3)
+
+
+backends = types.SimpleNamespace(mps=_MpsBackend())
+mps = _Mps()
+
+
+def randn(shape, **_kwargs):
+    return _FakeTensor(shape)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    (fake_site / "qwen_tts.py").write_text(
+        """
+print("sox warning: binary not found on PATH")
+__version__ = "0.1.1"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{fake_site}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(fake_site)
+    )
+    result = SubprocessRunner().run(
+        [sys.executable, "-c", cuda._MPS_PROBE_SCRIPT],
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    stdout_lines = [line for line in result.stdout.splitlines() if line.strip()]
+    assert len(stdout_lines) == 1
+    assert "noisy mps" not in result.stdout
+    assert "sox warning" not in result.stdout
+    assert "noisy mps torch stdout warning" in result.stderr
+    assert "noisy mps init stdout" in result.stderr
+    assert "sox warning: binary not found on PATH" in result.stderr
+
+    parsed = json.loads(result.stdout)
+    assert parsed["backend"] == "mps"
+    assert parsed["torch_available"] is True
+    assert parsed["torch_version"] == "2.16.0"
+    assert parsed["cuda_version"] is None
+    assert parsed["qwen_tts_available"] is True
+    assert parsed["qwen_tts_version"] == "0.1.1"
+    assert parsed["mps_built"] is True
+    assert parsed["mps_available"] is True
+    assert parsed["device_count"] == 1
+    assert isinstance(parsed["gpu_name"], str) and parsed["gpu_name"]
+    assert isinstance(parsed["vram_gb"], (int, float)) and parsed["vram_gb"] > 0
+    assert parsed["matmul_ok"] is True
+    assert parsed["error"] is None
+
+
+def test_verify_env_mps_resolves_venv_passes_fallback_env_and_preserves_cuda_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_qwen_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MPS_VENV", raising=False)
+
+    runner = FakeRunner(
+        lambda argv, _check: CommandResult(
+            args=argv,
+            returncode=0,
+            stdout=json.dumps(_valid_mps_probe_payload()),
+            stderr="",
+        )
+    )
+
+    result = cuda.verify_env(backend="mps", qwen3_tts_repo=repo, runner=runner)
+    assert runner.calls[0][0][0] == str(Path(".venv-mps") / "bin" / "python")
+    assert runner.envs[0] == {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+    assert result.backend == "mps"
+    assert result.cuda_version is None
+    assert result.gpu_name == "Apple M5 Max"
+    assert result.vram_gb == 128.0
+    assert result.torch_version == "2.16.0"
+    assert result.qwen_tts_version == "0.1.1"
+    assert result.matmul_ok is True
+
+    custom_mps_env = tmp_path / "env-mps"
+    monkeypatch.setenv("MPS_VENV", str(custom_mps_env))
+    cuda.verify_env(backend="mps", qwen3_tts_repo=repo, runner=runner)
+    assert runner.calls[1][0][0] == str(custom_mps_env / "bin" / "python")
+
+    explicit_mps = tmp_path / "explicit-mps"
+    cuda.verify_env(backend="mps", mps_venv=explicit_mps, qwen3_tts_repo=repo, runner=runner)
+    assert runner.calls[2][0][0] == str(explicit_mps / "bin" / "python")
+
+    # Backward compatibility: EnvVerifyResult defaults backend to "cuda"
+    legacy_result = cuda.EnvVerifyResult(
+        python_executable="python",
+        python_version="3.12.8",
+        torch_version="2.7.0+cu128",
+        cuda_version="12.8",
+        qwen_tts_version="0.1.0",
+        gpu_name="RTX PRO 6000",
+        vram_gb=96.0,
+        device_count=1,
+        matmul_ok=True,
+        prepare_script=repo / "finetuning" / "prepare_data.py",
+        train_script=repo / "finetuning" / "sft_12hz.py",
+    )
+    assert legacy_result.backend == "cuda"
+
+
+@pytest.mark.parametrize(
+    ("patch_payload", "expected_fragment"),
+    [
+        ({"torch_available": False, "torch_version": None}, "PyTorch"),
+        ({"qwen_tts_available": False, "qwen_tts_version": None}, "qwen_tts"),
+        ({"mps_available": False, "device_count": 0}, "mps"),
+        ({"gpu_name": None}, "Apple Silicon device name"),
+        ({"vram_gb": 0}, "Unified memory"),
+        ({"matmul_ok": False}, "matmul"),
+    ],
+)
+def test_verify_env_mps_fails_closed_with_setup_mps_hint(
+    tmp_path: Path,
+    patch_payload: dict[str, object],
+    expected_fragment: str,
+) -> None:
+    repo = _make_qwen_repo(tmp_path)
+    payload = _valid_mps_probe_payload(**patch_payload)
+    runner = FakeRunner(
+        lambda argv, _check: CommandResult(
+            args=argv,
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+        )
+    )
+    with pytest.raises(cuda.CudaPipelineError, match=r"setup-mps\.sh") as exc_info:
+        cuda.verify_env(
+            backend="mps",
+            python_executable="mps-py",
+            qwen3_tts_repo=repo,
+            runner=runner,
+        )
+    assert expected_fragment in str(exc_info.value)
+
+
+def test_verify_env_mps_fails_closed_on_nonzero_bad_json_and_missing_scripts(
+    tmp_path: Path,
+) -> None:
+    repo = _make_qwen_repo(tmp_path)
+
+    nonzero_runner = FakeRunner(
+        lambda argv, _check: CommandResult(args=argv, returncode=2, stdout="", stderr="no python")
+    )
+    with pytest.raises(cuda.CudaPipelineError, match=r"setup-mps\.sh"):
+        cuda.verify_env(
+            backend="mps",
+            python_executable="mps-py",
+            qwen3_tts_repo=repo,
+            runner=nonzero_runner,
+        )
+
+    bad_json_runner = FakeRunner(
+        lambda argv, _check: CommandResult(args=argv, returncode=0, stdout="{bad", stderr="")
+    )
+    with pytest.raises(cuda.CudaPipelineError, match=r"setup-mps\.sh"):
+        cuda.verify_env(
+            backend="mps",
+            python_executable="mps-py",
+            qwen3_tts_repo=repo,
+            runner=bad_json_runner,
+        )
+
+    (repo / "finetuning" / "prepare_data.py").unlink()
+    ok_runner = FakeRunner(
+        lambda argv, _check: CommandResult(
+            args=argv,
+            returncode=0,
+            stdout=json.dumps(_valid_mps_probe_payload()),
+            stderr="",
+        )
+    )
+    with pytest.raises(cuda.CudaPipelineError, match=r"setup-mps\.sh"):
+        cuda.verify_env(
+            backend="mps",
+            python_executable="mps-py",
+            qwen3_tts_repo=repo,
+            runner=ok_runner,
+        )
+
+
+def test_prepare_train_and_eval_mps_defaults_fallback_env_and_metadata(tmp_path: Path) -> None:
+    repo = _make_qwen_repo(tmp_path)
+    wav = tmp_path / "clip.wav"
+    wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    raw_jsonl = tmp_path / "raw.jsonl"
+    raw_jsonl.write_text(
+        json.dumps({"audio": str(wav), "text": "Hello", "ref_audio": str(wav)}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _prep_handler(argv: tuple[str, ...], _check: bool) -> CommandResult:
+        out_path = Path(argv[argv.index("--output_jsonl") + 1])
+        out_path.write_text('{"audio_codes":[1,2,3]}\n', encoding="utf-8")
+        return CommandResult(args=argv, returncode=0, stdout="ok", stderr="")
+
+    prep_runner = FakeRunner(_prep_handler)
+    mps_venv = tmp_path / ".venv-mps"
+    prep_res = cuda.prepare_dataset(
+        raw_jsonl,
+        tmp_path / "mps_codes.jsonl",
+        backend="mps",
+        mps_venv=mps_venv,
+        qwen3_tts_repo=repo,
+        runner=prep_runner,
+    )
+    assert prep_res.device == "mps"
+    assert prep_runner.calls[0][0][0] == str(mps_venv / "bin" / "python")
+    assert prep_runner.calls[0][0][prep_runner.calls[0][0].index("--device") + 1] == "mps"
+    assert prep_runner.envs[0] == {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+
+    # Explicit device="mps:0" under default backend="cuda" also passes MPS fallback env
+    cuda.prepare_dataset(
+        raw_jsonl,
+        tmp_path / "explicit_mps_codes.jsonl",
+        device="mps:0",
+        python_executable="custom-py",
+        qwen3_tts_repo=repo,
+        runner=prep_runner,
+    )
+    assert prep_runner.envs[1] == {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+
+    # Standard CUDA prepare does not inject MPS fallback env
+    cuda.prepare_dataset(
+        raw_jsonl,
+        tmp_path / "cuda_codes.jsonl",
+        python_executable="cuda-py",
+        qwen3_tts_repo=repo,
+        runner=prep_runner,
+    )
+    assert prep_runner.envs[2] is None
+
+    train_jsonl = tmp_path / "mps_codes.jsonl"
+    train_runner = FakeRunner(
+        lambda argv, _check: CommandResult(args=argv, returncode=0, stdout="ok", stderr="")
+    )
+    mps_out = tmp_path / "mps_ckpts"
+    train_res = cuda.train_model(
+        train_jsonl,
+        mps_out,
+        speaker_name="mps_voice",
+        backend="mps",
+        mps_venv=mps_venv,
+        qwen3_tts_repo=repo,
+        runner=train_runner,
+    )
+    assert train_runner.calls[0][0][0] == str(mps_venv / "bin" / "python")
+    assert train_runner.envs[0] == {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+    train_meta = json.loads(train_res.metadata_path.read_text(encoding="utf-8"))
+    assert train_meta["backend"] == "mps"
+
+    cuda_out = tmp_path / "cuda_ckpts"
+    cuda_train_res = cuda.train_model(
+        train_jsonl,
+        cuda_out,
+        speaker_name="cuda_voice",
+        python_executable="cuda-py",
+        qwen3_tts_repo=repo,
+        runner=train_runner,
+    )
+    assert train_runner.envs[1] is None
+    cuda_train_meta = json.loads(cuda_train_res.metadata_path.read_text(encoding="utf-8"))
+    assert cuda_train_meta["backend"] == "cuda"
+
+    (mps_out / "checkpoint-epoch-1").mkdir()
+
+    def _eval_handler(argv: tuple[str, ...], _check: bool) -> CommandResult:
+        out_dir = Path(argv[argv.index("--output-dir") + 1])
+        (out_dir / "prompt_01.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+        return CommandResult(args=argv, returncode=0, stdout="{}", stderr="")
+
+    eval_runner = FakeRunner(_eval_handler)
+    eval_res = cuda.eval_epochs(
+        mps_out,
+        tmp_path / "eval_mps",
+        speaker_name="mps_voice",
+        prompts=("Test prompt.",),
+        backend="mps",
+        mps_venv=mps_venv,
+        runner=eval_runner,
+    )
+    assert eval_runner.calls[0][0][0] == str(mps_venv / "bin" / "python")
+    assert eval_runner.calls[0][0][eval_runner.calls[0][0].index("--device") + 1] == "mps"
+    assert eval_runner.envs[0] == {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+    eval_report = json.loads(eval_res.report_path.read_text(encoding="utf-8"))
+    assert eval_report["backend"] == "mps"
+    assert eval_report["device"] == "mps"
+
+    # Explicit device="mps" under backend="cuda" also passes PYTORCH_ENABLE_MPS_FALLBACK=1
+    cuda.eval_epochs(
+        mps_out,
+        tmp_path / "eval_explicit_mps",
+        speaker_name="mps_voice",
+        prompts=("Test prompt.",),
+        device="mps",
+        python_executable="custom-py",
+        runner=eval_runner,
+    )
+    assert eval_runner.envs[1] == {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}
+
+
+def test_train_worker_sets_mps_fallback_only_on_darwin_without_clobbering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_file = tmp_path / "observed_env.json"
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        f"""
+import json
+import os
+from pathlib import Path
+
+Path({str(observed_file)!r}).write_text(
+    json.dumps({{"mps_fallback": os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK")}}),
+    encoding="utf-8",
+)
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    # On darwin when unset: sets PYTORCH_ENABLE_MPS_FALLBACK="1"
+    monkeypatch.setattr(train_worker.sys, "platform", "darwin")
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    assert train_worker.main(["--train-script", str(train_script)]) == 0
+    assert json.loads(observed_file.read_text(encoding="utf-8")) == {"mps_fallback": "1"}
+    assert os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") == "1"
+
+    # On darwin when already set: preserves existing value
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
+    assert train_worker.main(["--train-script", str(train_script)]) == 0
+    assert json.loads(observed_file.read_text(encoding="utf-8")) == {"mps_fallback": "0"}
+    assert os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") == "0"
+
+    # On non-darwin: does not mutate os.environ
+    monkeypatch.setattr(train_worker.sys, "platform", "linux")
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    assert train_worker.main(["--train-script", str(train_script)]) == 0
+    assert json.loads(observed_file.read_text(encoding="utf-8")) == {"mps_fallback": None}
+    assert "PYTORCH_ENABLE_MPS_FALLBACK" not in os.environ
