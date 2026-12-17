@@ -1,0 +1,14 @@
+[[tool]]
+name = "uv"
+check = "command -v uv"
+admin = "Install uv on the builder host and ensure it is on PATH."
+
+[[tool]]
+name = "python3"
+check = "command -v python3"
+admin = "Install Python 3.11 or newer as python3 on the builder host."
+
+[[tool]]
+name = "git"
+check = "command -v git"
+admin = "Install Git on the builder host."

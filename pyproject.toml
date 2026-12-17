@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qwen3-tts-fine-tune"
+version = "0.1.0"
+description = "Reusable voice-agnostic fine-tuning harness for Qwen3-TTS base models."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "soundfile>=0.12",
+]
+
+[project.scripts]
+qwen3-tts-ft = "qwen3_tts_ft.cli:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+cuda = [
+    "torch>=2.4",
+    "qwen-tts>=0.1.0",
+]
+mlx = [
+    "mlx-audio>=0.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cuda" },
+        { extra = "mlx" },
+    ],
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qwen3_tts_ft"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-q"]
