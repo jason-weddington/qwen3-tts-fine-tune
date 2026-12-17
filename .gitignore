@@ -1,0 +1,35 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Datasets, voice runs, model checkpoints, and audio artifacts
+data/
+datasets/
+runs/
+outputs/
+checkpoints/
+models/
+eval_samples/
+vendor/
+*.wav
+*.flac
+*.m4a
+*.mp3
+*.aiff
+*.safetensors
+*.pt
+*.pth
+*.bin
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
