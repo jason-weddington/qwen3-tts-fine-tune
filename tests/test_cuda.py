@@ -87,6 +87,7 @@ def _valid_probe_payload(**overrides: object) -> dict[str, object]:
 
 def test_cuda_and_eval_worker_do_not_import_gpu_or_mlx_modules() -> None:
     for forbidden in (
+        "accelerate",
         "torch",
         "qwen_tts",
         "mlx",
@@ -937,7 +938,15 @@ try:
 except SystemExit as exc:
     assert exc.code == 0
 
-forbidden = ("torch", "qwen_tts", "flash_attn", "huggingface_hub", "mlx", "mlx_audio")
+forbidden = (
+    "accelerate",
+    "torch",
+    "qwen_tts",
+    "flash_attn",
+    "huggingface_hub",
+    "mlx",
+    "mlx_audio",
+)
 loaded = [name for name in forbidden if name in sys.modules]
 assert not loaded, f"unexpected lazy imports loaded: {loaded}"
 """.strip()
@@ -1250,3 +1259,386 @@ def test_train_worker_fails_closed_and_propagates_system_exit(
         ]
     )
     assert exit_code == 7
+
+
+def test_train_worker_accelerator_project_dir_fallback_and_passthrough(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_dir = tmp_path / "checkpoints"
+    explicit_dir = tmp_path / "explicit-logs"
+    sentinel_config = object()
+    recorded_kwargs: list[dict[str, object]] = []
+
+    class _FakeAccelerator:
+        def __init__(self, **kwargs: object) -> None:
+            recorded_kwargs.append(dict(kwargs))
+
+    original_init = _FakeAccelerator.__dict__["__init__"]
+    fake_accelerate = types.ModuleType("accelerate")
+    fake_accelerate.Accelerator = _FakeAccelerator  # type: ignore[attr-defined]
+    fake_accelerate.SENTINEL_CONFIG = sentinel_config  # type: ignore[attr-defined]
+    fake_accelerate.EXPLICIT_DIR = str(explicit_dir)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "accelerate", fake_accelerate)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        """
+import accelerate
+from accelerate import Accelerator
+
+Accelerator(gradient_accumulation_steps=4, mixed_precision="bf16", log_with="tensorboard")
+Accelerator(log_with=["tensorboard"], project_dir=None, project_config=None)
+Accelerator(log_with="tensorboard", project_dir=accelerate.EXPLICIT_DIR)
+Accelerator(log_with="tensorboard", project_config=accelerate.SENTINEL_CONFIG)
+Accelerator(log_with="tensorboard", project_dir="")
+Accelerator(mixed_precision="bf16")
+Accelerator(log_with=None)
+Accelerator(log_with="")
+Accelerator(log_with=[])
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    exit_code = train_worker.main(
+        [
+            "--train-script",
+            str(train_script),
+            "--",
+            "--output_model_path",
+            str(output_dir),
+        ]
+    )
+
+    assert exit_code == 0
+    expected_logs_dir = str(output_dir / "logs")
+    assert recorded_kwargs == [
+        {
+            "gradient_accumulation_steps": 4,
+            "mixed_precision": "bf16",
+            "log_with": "tensorboard",
+            "project_dir": expected_logs_dir,
+        },
+        {
+            "log_with": ["tensorboard"],
+            "project_dir": expected_logs_dir,
+            "project_config": None,
+        },
+        {
+            "log_with": "tensorboard",
+            "project_dir": str(explicit_dir),
+        },
+        {
+            "log_with": "tensorboard",
+            "project_config": sentinel_config,
+        },
+        {
+            "log_with": "tensorboard",
+            "project_dir": "",
+        },
+        {
+            "mixed_precision": "bf16",
+        },
+        {
+            "log_with": None,
+        },
+        {
+            "log_with": "",
+        },
+        {
+            "log_with": [],
+        },
+    ]
+    assert _FakeAccelerator.__dict__["__init__"] is original_init
+
+
+@pytest.mark.parametrize(
+    ("extra_argv", "expected_subdir"),
+    [
+        (["--", "--output_model_path", "{first}", "--output_model_path={second}"], "second"),
+        (["--", "--output_model_path={first}", "--output_model_path", "{second}"], "second"),
+        (
+            [
+                "--",
+                "--output_model_path",
+                "{first}",
+                "--",
+                "--output_model_path",
+                "{second}",
+            ],
+            "first",
+        ),
+        (["--", "--flag", "--", "--output_model_path", "{first}"], None),
+        (["--output_model_path={first}", "--output_model_path", "{second}"], "second"),
+    ],
+)
+def test_train_worker_output_model_path_last_wins_and_ignores_after_separator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_argv: list[str],
+    expected_subdir: str | None,
+) -> None:
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    recorded_kwargs: list[dict[str, object]] = []
+
+    class _FakeAccelerator:
+        def __init__(self, **kwargs: object) -> None:
+            recorded_kwargs.append(dict(kwargs))
+
+    original_init = _FakeAccelerator.__dict__["__init__"]
+    fake_accelerate = types.ModuleType("accelerate")
+    fake_accelerate.Accelerator = _FakeAccelerator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "accelerate", fake_accelerate)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        """
+from accelerate import Accelerator
+
+Accelerator(log_with="tensorboard")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    formatted_argv = [
+        token.format(first=str(first_dir), second=str(second_dir)) for token in extra_argv
+    ]
+    exit_code = train_worker.main(["--train-script", str(train_script), *formatted_argv])
+
+    assert exit_code == 0
+    if expected_subdir is None:
+        assert recorded_kwargs == [{"log_with": "tensorboard"}]
+    else:
+        expected_dir = first_dir if expected_subdir == "first" else second_dir
+        assert recorded_kwargs == [
+            {"log_with": "tensorboard", "project_dir": str(expected_dir / "logs")}
+        ]
+    assert _FakeAccelerator.__dict__["__init__"] is original_init
+
+
+@pytest.mark.parametrize(
+    "forwarded_tokens",
+    [
+        [],
+        ["--output_model_path="],
+        ["--output_model_path", "   "],
+        ["--output_model_path", "{valid}", "--output_model_path="],
+        ["--output_model_path", "{valid}", "--output_model_path"],
+        ["--output_model_path"],
+    ],
+)
+def test_train_worker_output_model_path_absent_blank_or_dangling_skips_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    forwarded_tokens: list[str],
+) -> None:
+    valid_dir = tmp_path / "valid-out"
+    recorded_kwargs: list[dict[str, object]] = []
+
+    class _FakeAccelerator:
+        def __init__(self, **kwargs: object) -> None:
+            recorded_kwargs.append(dict(kwargs))
+
+    original_init = _FakeAccelerator.__dict__["__init__"]
+    fake_accelerate = types.ModuleType("accelerate")
+    fake_accelerate.Accelerator = _FakeAccelerator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "accelerate", fake_accelerate)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        """
+from accelerate import Accelerator
+
+Accelerator(log_with="tensorboard")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    formatted_tokens = [token.format(valid=str(valid_dir)) for token in forwarded_tokens]
+    exit_code = train_worker.main(["--train-script", str(train_script), "--", *formatted_tokens])
+
+    assert exit_code == 0
+    assert recorded_kwargs == [{"log_with": "tensorboard"}]
+    assert _FakeAccelerator.__dict__["__init__"] is original_init
+
+
+def test_train_worker_restores_accelerator_init_on_exit_and_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_dir = tmp_path / "out"
+    recorded_kwargs: list[dict[str, object]] = []
+
+    class _BaseAccelerator:
+        def __init__(self, **kwargs: object) -> None:
+            recorded_kwargs.append(dict(kwargs))
+
+    class _FakeAccelerator(_BaseAccelerator):
+        pass
+
+    assert "__init__" not in _FakeAccelerator.__dict__
+    fake_accelerate = types.ModuleType("accelerate")
+    fake_accelerate.Accelerator = _FakeAccelerator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "accelerate", fake_accelerate)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    exit_script = tmp_path / "exit_script.py"
+    exit_script.write_text(
+        """
+import sys
+from accelerate import Accelerator
+
+Accelerator(log_with="tensorboard")
+sys.exit(3)
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    exit_code = train_worker.main(
+        [
+            "--train-script",
+            str(exit_script),
+            "--",
+            "--output_model_path",
+            str(output_dir),
+        ]
+    )
+    assert exit_code == 3
+    assert recorded_kwargs == [{"log_with": "tensorboard", "project_dir": str(output_dir / "logs")}]
+    assert "__init__" not in _FakeAccelerator.__dict__
+
+    recorded_kwargs.clear()
+    own_recorded: list[dict[str, object]] = []
+
+    class _OwnInitAccelerator:
+        def __init__(self, **kwargs: object) -> None:
+            own_recorded.append(dict(kwargs))
+
+    original_own_init = _OwnInitAccelerator.__dict__["__init__"]
+    fake_accelerate.Accelerator = _OwnInitAccelerator  # type: ignore[attr-defined]
+
+    boom_script = tmp_path / "boom_script.py"
+    boom_script.write_text(
+        """
+from accelerate import Accelerator
+
+Accelerator(log_with="tensorboard")
+raise RuntimeError("boom")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    sentinel_argv = ["orig_prog", "--flag"]
+    monkeypatch.setattr(sys, "argv", list(sentinel_argv))
+    original_path = list(sys.path)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        train_worker.main(
+            [
+                "--train-script",
+                str(boom_script),
+                "--",
+                "--output_model_path",
+                str(output_dir),
+            ]
+        )
+
+    assert own_recorded == [{"log_with": "tensorboard", "project_dir": str(output_dir / "logs")}]
+    assert _OwnInitAccelerator.__dict__["__init__"] is original_own_init
+    assert sys.argv == sentinel_argv
+    assert sys.path == original_path
+
+
+def test_train_worker_accelerator_fallback_handles_missing_and_transitive_import_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.abc
+    import importlib.machinery
+
+    output_dir = tmp_path / "out"
+    monkeypatch.setitem(sys.modules, "accelerate", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    assert (
+        train_worker._install_accelerator_project_dir_fallback(
+            ["--output_model_path", str(output_dir)]
+        )
+        is None
+    )
+
+    plain_script = tmp_path / "plain_script.py"
+    plain_script.write_text("VALUE = 1\n", encoding="utf-8")
+    exit_code = train_worker.main(
+        [
+            "--train-script",
+            str(plain_script),
+            "--",
+            "--output_model_path",
+            str(output_dir),
+        ]
+    )
+    assert exit_code == 0
+
+    class _TransitiveErrorLoader(importlib.abc.Loader):
+        def create_module(self, spec: importlib.machinery.ModuleSpec) -> types.ModuleType | None:
+            del spec
+            return None
+
+        def exec_module(self, module: types.ModuleType) -> None:
+            del module
+            raise ModuleNotFoundError("No module named 'missing_dep'", name="missing_dep")
+
+    class _TransitiveErrorFinder(importlib.abc.MetaPathFinder):
+        def find_spec(
+            self,
+            fullname: str,
+            path: Sequence[str] | None,
+            target: types.ModuleType | None = None,
+        ) -> importlib.machinery.ModuleSpec | None:
+            del path, target
+            if fullname == "accelerate":
+                return importlib.machinery.ModuleSpec("accelerate", _TransitiveErrorLoader())
+            return None
+
+    class _FakeQwenModel:
+        @classmethod
+        def from_pretrained(cls, path: str, **kwargs: object) -> str:
+            del cls, path, kwargs
+            return "model"
+
+    original_from_pretrained = _FakeQwenModel.__dict__["from_pretrained"]
+    fake_qwen_tts = types.ModuleType("qwen_tts")
+    fake_qwen_tts.Qwen3TTSModel = _FakeQwenModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen_tts)
+    monkeypatch.setitem(sys.modules, "flash_attn", None)  # type: ignore[arg-type]
+    monkeypatch.delitem(sys.modules, "accelerate", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_TransitiveErrorFinder(), *sys.meta_path])
+
+    with pytest.raises(ModuleNotFoundError, match="missing_dep"):
+        train_worker._install_accelerator_project_dir_fallback(
+            ["--output_model_path", str(output_dir)]
+        )
+
+    sentinel_argv = ["orig_prog", "--keep"]
+    monkeypatch.setattr(sys, "argv", list(sentinel_argv))
+    original_path = list(sys.path)
+
+    with pytest.raises(ModuleNotFoundError, match="missing_dep"):
+        train_worker.main(
+            [
+                "--train-script",
+                str(plain_script),
+                "--",
+                "--output_model_path",
+                str(output_dir),
+            ]
+        )
+
+    assert _FakeQwenModel.__dict__["from_pretrained"] is original_from_pretrained
+    assert sys.argv == sentinel_argv
+    assert sys.path == original_path

@@ -97,6 +97,32 @@ def _resolve_init_model_path_args(forwarded_args: Sequence[str]) -> list[str]:
     return args_list
 
 
+def _extract_output_model_path(forwarded_args: Sequence[str]) -> str | None:
+    """Resolve the last --output_model_path value before any -- token."""
+    args_list = list(forwarded_args)
+    last_value: str | None = None
+
+    index = 0
+    while index < len(args_list):
+        token = args_list[index]
+        if token == "--":
+            break
+        if token == "--output_model_path":
+            if index + 1 >= len(args_list):
+                last_value = None
+                break
+            last_value = args_list[index + 1]
+            index += 2
+            continue
+        if token.startswith("--output_model_path="):
+            last_value = token.split("=", 1)[1]
+        index += 1
+
+    if last_value is None or not last_value.strip():
+        return None
+    return last_value
+
+
 def _is_flash_attn_available() -> bool:
     """Return True when flash_attn can be imported without error."""
     try:
@@ -150,8 +176,60 @@ def _install_sdpa_fallback() -> Callable[[], None] | None:
     return _restore
 
 
+def _install_accelerator_project_dir_fallback(
+    forwarded_args: Sequence[str],
+) -> Callable[[], None] | None:
+    """Wrap Accelerator.__init__ to supply project_dir when tensorboard logging lacks it."""
+    output_model_path = _extract_output_model_path(forwarded_args)
+    if output_model_path is None:
+        return None
+
+    try:
+        from accelerate import Accelerator
+    except ModuleNotFoundError as exc:
+        if exc.name == "accelerate":
+            return None
+        raise
+
+    default_project_dir = str(Path(output_model_path) / "logs")
+    had_own = "__init__" in Accelerator.__dict__
+    original_raw = Accelerator.__dict__.get("__init__")
+    original_init = Accelerator.__init__
+
+    mro_desc = original_raw
+    if mro_desc is None:
+        for base in Accelerator.__mro__[1:]:
+            if "__init__" in base.__dict__:
+                mro_desc = base.__dict__["__init__"]
+                break
+
+    def _project_dir_init(self: object, *args: object, **kwargs: object) -> None:
+        if (
+            kwargs.get("log_with")
+            and kwargs.get("project_dir") is None
+            and kwargs.get("project_config") is None
+        ):
+            kwargs = dict(kwargs)
+            kwargs["project_dir"] = default_project_dir
+        if mro_desc is not None and hasattr(mro_desc, "__get__"):
+            bound = mro_desc.__get__(self, type(self))
+            bound(*args, **kwargs)
+            return
+        original_init(self, *args, **kwargs)
+
+    Accelerator.__init__ = _project_dir_init  # type: ignore[method-assign]
+
+    def _restore() -> None:
+        if had_own:
+            Accelerator.__init__ = original_raw  # type: ignore[method-assign]
+        elif "__init__" in Accelerator.__dict__:
+            delattr(Accelerator, "__init__")
+
+    return _restore
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for launching sft_12hz.py with HF snapshot and SDPA guards."""
+    """CLI entrypoint for launching sft_12hz.py with HF snapshot, SDPA, and log dir guards."""
     train_script, forwarded_args = _parse_worker_args(argv)
 
     if not train_script.is_file():
@@ -169,11 +247,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     original_argv = list(sys.argv)
     original_path = list(sys.path)
     restore_from_pretrained: Callable[[], None] | None = None
+    restore_accelerator_init: Callable[[], None] | None = None
 
     try:
         sys.path.insert(0, script_dir)
         sys.argv = [str(resolved_script), *resolved_args]
         restore_from_pretrained = _install_sdpa_fallback()
+        restore_accelerator_init = _install_accelerator_project_dir_fallback(resolved_args)
         runpy.run_path(str(resolved_script), run_name="__main__")
     except SystemExit as exc:
         if exc.code is None:
@@ -183,10 +263,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(exc.code, file=sys.stderr)
         return 1
     finally:
-        if restore_from_pretrained is not None:
-            restore_from_pretrained()
-        sys.argv[:] = original_argv
-        sys.path[:] = original_path
+        try:
+            if restore_accelerator_init is not None:
+                restore_accelerator_init()
+        finally:
+            try:
+                if restore_from_pretrained is not None:
+                    restore_from_pretrained()
+            finally:
+                sys.argv[:] = original_argv
+                sys.path[:] = original_path
 
     return 0
 
