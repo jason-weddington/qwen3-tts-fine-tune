@@ -1,4 +1,4 @@
-"""Offline unit tests for scripts/setup-cuda.sh, qwen3_tts_ft.cuda, and eval_worker."""
+"""Offline unit tests for setup-cuda.sh, qwen3_tts_ft.cuda, eval_worker, and train_worker."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from qwen3_tts_ft import (
     VoiceRunConfig,
     cuda,
     eval_worker,
+    train_worker,
 )
 from qwen3_tts_ft.config import DEFAULT_BASE_MODEL, DEFAULT_TOKENIZER_MODEL
 
@@ -85,7 +86,14 @@ def _valid_probe_payload(**overrides: object) -> dict[str, object]:
 
 
 def test_cuda_and_eval_worker_do_not_import_gpu_or_mlx_modules() -> None:
-    for forbidden in ("torch", "qwen_tts", "mlx", "mlx_audio", "flash_attn"):
+    for forbidden in (
+        "torch",
+        "qwen_tts",
+        "mlx",
+        "mlx_audio",
+        "flash_attn",
+        "huggingface_hub",
+    ):
         assert forbidden not in sys.modules
 
 
@@ -124,6 +132,14 @@ def test_setup_cuda_dry_run_defaults_and_env_overrides(tmp_path: Path) -> None:
     assert "vendor/Qwen3-TTS" in out
     assert "finetuning/prepare_data.py" in out
     assert "finetuning/sft_12hz.py" in out
+
+    pip_qwen_lines = [
+        line
+        for line in out.splitlines()
+        if "uv pip install" in line and "qwen-tts" in line and "accelerate" in line
+    ]
+    assert len(pip_qwen_lines) == 1
+    assert "tensorboard" in pip_qwen_lines[0].split()
 
     custom_venv = tmp_path / "custom-cuda-venv"
     custom_repo = tmp_path / "custom-qwen-repo"
@@ -263,6 +279,146 @@ def test_verify_env_fails_closed_on_nonzero_invalid_json_or_missing_scripts(tmp_
     )
     with pytest.raises(cuda.CudaPipelineError, match=r"sft_12hz\.py"):
         cuda.verify_env(python_executable="python", qwen3_tts_repo=repo, runner=ok_probe_runner)
+
+
+def test_cuda_probe_script_redirects_noisy_import_stdout_to_stderr(tmp_path: Path) -> None:
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir()
+    (fake_site / "torch.py").write_text(
+        """
+import types
+
+print("noisy torch stdout warning")
+__version__ = "2.11.0+cu128"
+bfloat16 = "bf16"
+version = types.SimpleNamespace(cuda="12.8")
+
+
+class _FakeTensor:
+    def __init__(self, shape):
+        self.shape = shape
+
+    def __matmul__(self, _other):
+        return _FakeTensor((16, 16))
+
+
+class _Cuda:
+    @staticmethod
+    def is_available():
+        print("noisy cuda init stdout")
+        return True
+
+    @staticmethod
+    def device_count():
+        return 1
+
+    @staticmethod
+    def get_device_properties(_index):
+        return types.SimpleNamespace(name="Fake RTX 5090", total_memory=32 * (1024 ** 3))
+
+    @staticmethod
+    def synchronize():
+        return None
+
+
+cuda = _Cuda()
+
+
+def randn(shape, **_kwargs):
+    return _FakeTensor(shape)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    (fake_site / "qwen_tts.py").write_text(
+        """
+print("sox warning: binary not found on PATH")
+print("flash-attn warning: falling back")
+__version__ = "0.1.1"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{fake_site}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(fake_site)
+    )
+    result = SubprocessRunner().run(
+        [sys.executable, "-c", cuda._CUDA_PROBE_SCRIPT],
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    stdout_lines = [line for line in result.stdout.splitlines() if line.strip()]
+    assert len(stdout_lines) == 1
+    assert "sox warning" not in result.stdout
+    assert "flash-attn warning" not in result.stdout
+    assert "noisy torch stdout warning" in result.stderr
+    assert "noisy cuda init stdout" in result.stderr
+    assert "sox warning: binary not found on PATH" in result.stderr
+    assert "flash-attn warning: falling back" in result.stderr
+
+    parsed = json.loads(result.stdout)
+    assert parsed["torch_available"] is True
+    assert parsed["torch_version"] == "2.11.0+cu128"
+    assert parsed["cuda_version"] == "12.8"
+    assert parsed["qwen_tts_available"] is True
+    assert parsed["qwen_tts_version"] == "0.1.1"
+    assert parsed["cuda_available"] is True
+    assert parsed["device_count"] == 1
+    assert parsed["gpu_name"] == "Fake RTX 5090"
+    assert parsed["vram_gb"] == 32.0
+    assert parsed["matmul_ok"] is True
+    assert parsed["error"] is None
+
+
+def test_verify_env_accepts_leading_warning_lines_and_fails_closed_on_bad_json(
+    tmp_path: Path,
+) -> None:
+    repo = _make_qwen_repo(tmp_path)
+    noisy_stdout = (
+        "WARNING: sox executable not found\n"
+        "WARNING: flash-attn not installed\n"
+        f"{json.dumps(_valid_probe_payload())}\n"
+    )
+    noisy_runner = FakeRunner(
+        lambda argv, _check: CommandResult(
+            args=argv,
+            returncode=0,
+            stdout=noisy_stdout,
+            stderr="",
+        )
+    )
+    result = cuda.verify_env(
+        python_executable="cuda-py",
+        qwen3_tts_repo=repo,
+        runner=noisy_runner,
+    )
+    assert result.gpu_name == "NVIDIA RTX PRO 6000"
+    assert result.matmul_ok is True
+
+    valid_line = json.dumps(_valid_probe_payload())
+    for bad_stdout, expected_err in (
+        ("", "invalid JSON"),
+        ("   \n\n", "invalid JSON"),
+        ("warning line\n{broken json\n", "invalid JSON"),
+        (f"{valid_line}\ntrailing garbage\n", "invalid JSON"),
+        (f"{valid_line} trailing garbage", "invalid JSON"),
+        ("[1, 2, 3]\n", "instead of a JSON object"),
+        ("warning line\n[1, 2, 3]\n", "instead of a JSON object"),
+        ('warning line\n"plain-string"\n', "instead of a JSON object"),
+    ):
+        bad_runner = FakeRunner(
+            lambda argv, _check, out=bad_stdout: CommandResult(
+                args=argv,
+                returncode=0,
+                stdout=out,
+                stderr="",
+            )
+        )
+        with pytest.raises(cuda.CudaPipelineError, match=expected_err):
+            cuda.verify_env(python_executable="cuda-py", qwen3_tts_repo=repo, runner=bad_runner)
 
 
 def test_prepare_dataset_validates_manifest_invokes_prepare_and_verifies_output(
@@ -472,10 +628,14 @@ def test_train_model_constructs_exact_args_and_writes_metadata_on_success(tmp_pa
     )
 
     assert len(runner.calls) == 1
+    assert cuda.TRAIN_WORKER_PATH.is_file()
     argv = runner.calls[0][0]
     assert argv == (
         "cuda-py",
+        str(cuda.TRAIN_WORKER_PATH),
+        "--train-script",
         str(repo / "finetuning" / "sft_12hz.py"),
+        "--",
         "--init_model_path",
         DEFAULT_BASE_MODEL,
         "--output_model_path",
@@ -760,3 +920,333 @@ def test_eval_worker_help_and_lazy_synthesis(
     assert recorded_calls[0] == ("from_pretrained", str(ckpt_dir), "cuda:0:bf16-sentinel")
     assert recorded_calls[1] == ("generate", "First test prompt.", "English:voice_alpha")
     assert recorded_calls[2] == ("generate", "Second test prompt.", "English:voice_alpha")
+
+
+def test_train_worker_help_keeps_gpu_and_hf_imports_lazy() -> None:
+    runner = SubprocessRunner()
+    help_res = runner.run([sys.executable, str(cuda.TRAIN_WORKER_PATH), "--help"])
+    assert help_res.returncode == 0
+    assert "--train-script" in help_res.stdout
+
+    probe_code = """
+import sys
+from qwen3_tts_ft import train_worker
+
+try:
+    train_worker.main(["--help"])
+except SystemExit as exc:
+    assert exc.code == 0
+
+forbidden = ("torch", "qwen_tts", "flash_attn", "huggingface_hub", "mlx", "mlx_audio")
+loaded = [name for name in forbidden if name in sys.modules]
+assert not loaded, f"unexpected lazy imports loaded: {loaded}"
+""".strip()
+    lazy_res = runner.run([sys.executable, "-c", probe_code])
+    assert lazy_res.returncode == 0, lazy_res.stderr
+
+
+def test_train_worker_local_dir_passthrough_skips_snapshot_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_model_dir = tmp_path / "local-model"
+    local_model_dir.mkdir()
+    captured_path = tmp_path / "captured.json"
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        f"""
+import json
+import sys
+from pathlib import Path
+
+Path({str(captured_path)!r}).write_text(json.dumps(sys.argv), encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    snapshot_calls: list[str] = []
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _forbid_snapshot(repo_id: str) -> str:
+        snapshot_calls.append(repo_id)
+        raise AssertionError("snapshot_download must not be called for local directories")
+
+    fake_hf.snapshot_download = _forbid_snapshot  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    exit_code = train_worker.main(
+        [
+            "--train-script",
+            str(train_script),
+            "--",
+            "--init_model_path",
+            "Qwen/ShouldBeOverridden",
+            "--init_model_path",
+            str(local_model_dir),
+            "--speaker_name",
+            "narrator",
+        ]
+    )
+
+    assert exit_code == 0
+    assert snapshot_calls == []
+    recorded_argv = json.loads(captured_path.read_text(encoding="utf-8"))
+    assert recorded_argv == [
+        str(train_script.resolve()),
+        "--init_model_path",
+        "Qwen/ShouldBeOverridden",
+        "--init_model_path",
+        str(local_model_dir),
+        "--speaker_name",
+        "narrator",
+    ]
+
+
+@pytest.mark.parametrize("use_equals", [False, True])
+@pytest.mark.parametrize("use_separator", [True, False])
+def test_train_worker_resolves_hf_repo_id_with_last_wins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_equals: bool,
+    use_separator: bool,
+) -> None:
+    resolved_dir = tmp_path / "hf_snapshot"
+    resolved_dir.mkdir()
+    captured_path = tmp_path / "captured.json"
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        f"""
+import json
+import sys
+from pathlib import Path
+
+Path({str(captured_path)!r}).write_text(json.dumps(sys.argv), encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    snapshot_calls: list[str] = []
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _fake_snapshot(repo_id: str) -> str:
+        snapshot_calls.append(repo_id)
+        return str(resolved_dir)
+
+    fake_hf.snapshot_download = _fake_snapshot  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    argv: list[str] = ["--train-script", str(train_script)]
+    if use_separator:
+        argv.append("--")
+    argv.extend(["--init_model_path", "First/Model-To-Ignore"])
+    if use_equals:
+        argv.append("--init_model_path=Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+    else:
+        argv.extend(["--init_model_path", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"])
+    argv.extend(["--num_epochs", "3"])
+
+    exit_code = train_worker.main(argv)
+
+    assert exit_code == 0
+    assert snapshot_calls == ["Qwen/Qwen3-TTS-12Hz-1.7B-Base"]
+    recorded_argv = json.loads(captured_path.read_text(encoding="utf-8"))
+    assert recorded_argv[0] == str(train_script.resolve())
+    assert recorded_argv[1:3] == ["--init_model_path", "First/Model-To-Ignore"]
+    if use_equals:
+        assert recorded_argv[3] == f"--init_model_path={resolved_dir}"
+        assert recorded_argv[4:] == ["--num_epochs", "3"]
+    else:
+        assert recorded_argv[3:5] == ["--init_model_path", str(resolved_dir)]
+        assert recorded_argv[5:] == ["--num_epochs", "3"]
+
+
+def test_train_worker_sdpa_fallback_when_flash_attn_absent_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    helper_name = "_train_worker_sibling_helper"
+    (tmp_path / f"{helper_name}.py").write_text("SIBLING_VALUE = 'loaded-ok'\n", encoding="utf-8")
+
+    observed_impls: list[object] = []
+
+    class _FakeQwenModel:
+        @classmethod
+        def from_pretrained(cls, path: str, **kwargs: object) -> str:
+            del cls
+            observed_impls.append((path, kwargs.get("attn_implementation")))
+            return "model"
+
+    original_descriptor = _FakeQwenModel.__dict__["from_pretrained"]
+    fake_qwen_tts = types.ModuleType("qwen_tts")
+    fake_qwen_tts.Qwen3TTSModel = _FakeQwenModel  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen_tts)
+    monkeypatch.setitem(sys.modules, "flash_attn", None)  # type: ignore[arg-type]
+
+    captured_sibling: list[str] = []
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        f"""
+import {helper_name}
+from qwen_tts import Qwen3TTSModel
+
+assert {helper_name}.SIBLING_VALUE == "loaded-ok"
+Qwen3TTSModel.from_pretrained({str(model_dir)!r}, attn_implementation="flash_attention_2")
+Qwen3TTSModel.from_pretrained({str(model_dir)!r}, attn_implementation="eager")
+Qwen3TTSModel.from_pretrained({str(model_dir)!r})
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    sentinel_argv = ["original_prog", "--keep"]
+    monkeypatch.setattr(sys, "argv", list(sentinel_argv))
+    original_path = list(sys.path)
+    try:
+        exit_code = train_worker.main(
+            [
+                "--train-script",
+                str(train_script),
+                "--",
+                "--init_model_path",
+                str(model_dir),
+            ]
+        )
+        captured_sibling.append(str(sys.modules.get(helper_name) is not None))
+    finally:
+        sys.modules.pop(helper_name, None)
+
+    assert exit_code == 0
+    assert captured_sibling == ["True"]
+    assert observed_impls == [
+        (str(model_dir), "sdpa"),
+        (str(model_dir), "eager"),
+        (str(model_dir), None),
+    ]
+    assert _FakeQwenModel.__dict__["from_pretrained"] is original_descriptor
+    assert sys.argv == sentinel_argv
+    assert sys.path == original_path
+
+
+def test_train_worker_preserves_flash_attention_2_when_flash_attn_importable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    observed_impls: list[object] = []
+
+    class _FakeQwenModel:
+        @classmethod
+        def from_pretrained(cls, path: str, **kwargs: object) -> str:
+            del cls
+            observed_impls.append((path, kwargs.get("attn_implementation")))
+            return "model"
+
+    original_descriptor = _FakeQwenModel.__dict__["from_pretrained"]
+    fake_qwen_tts = types.ModuleType("qwen_tts")
+    fake_qwen_tts.Qwen3TTSModel = _FakeQwenModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen_tts)
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text(
+        f"""
+from qwen_tts import Qwen3TTSModel
+
+Qwen3TTSModel.from_pretrained({str(model_dir)!r}, attn_implementation="flash_attention_2")
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    exit_code = train_worker.main(
+        [
+            "--train-script",
+            str(train_script),
+            "--",
+            "--init_model_path",
+            str(model_dir),
+        ]
+    )
+
+    assert exit_code == 0
+    assert observed_impls == [(str(model_dir), "flash_attention_2")]
+    assert _FakeQwenModel.__dict__["from_pretrained"] is original_descriptor
+
+
+def test_train_worker_fails_closed_and_propagates_system_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot_called = False
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def _unexpected_snapshot(repo_id: str) -> str:
+        nonlocal snapshot_called
+        snapshot_called = True
+        return repo_id
+
+    fake_hf.snapshot_download = _unexpected_snapshot  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    missing_script = tmp_path / "does_not_exist.py"
+    missing_code = train_worker.main(
+        [
+            "--train-script",
+            str(missing_script),
+            "--",
+            "--init_model_path",
+            "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        ]
+    )
+    assert missing_code != 0
+    assert snapshot_called is False
+    assert "does not exist" in capsys.readouterr().err
+
+    train_script = tmp_path / "sft_12hz.py"
+    train_script.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
+
+    fake_hf_missing_dir = types.ModuleType("huggingface_hub")
+    fake_hf_missing_dir.snapshot_download = lambda _repo_id: str(tmp_path / "not-created")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_missing_dir)
+
+    bad_snapshot_code = train_worker.main(
+        [
+            "--train-script",
+            str(train_script),
+            "--",
+            "--init_model_path",
+            "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        ]
+    )
+    assert bad_snapshot_code != 0
+    assert "not an existing directory" in capsys.readouterr().err
+
+    empty_init_code = train_worker.main(
+        [
+            "--train-script",
+            str(train_script),
+            "--",
+            "--init_model_path=",
+        ]
+    )
+    assert empty_init_code != 0
+    assert "must not be empty" in capsys.readouterr().err
+
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+    exit_code = train_worker.main(
+        [
+            "--train-script",
+            str(train_script),
+            "--",
+            "--init_model_path",
+            str(local_dir),
+        ]
+    )
+    assert exit_code == 7

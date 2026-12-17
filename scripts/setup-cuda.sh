@@ -72,7 +72,7 @@ fi
 
 run_cmd uv venv --python "${CUDA_PYTHON}" "${CUDA_VENV}"
 run_cmd uv pip install --python "${VENV_PYTHON}" --index-url "${PYTORCH_CUDA_INDEX_URL}" torch torchvision torchaudio
-run_cmd uv pip install --python "${VENV_PYTHON}" qwen-tts accelerate soundfile safetensors numpy
+run_cmd uv pip install --python "${VENV_PYTHON}" qwen-tts accelerate tensorboard soundfile safetensors numpy
 run_cmd uv pip install --python "${VENV_PYTHON}" --no-deps -e .
 
 if [[ -d "${QWEN3_TTS_REPO_DIR}/.git" ]]; then

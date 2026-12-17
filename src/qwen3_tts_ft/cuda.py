@@ -29,6 +29,7 @@ DEFAULT_DEVICE = "cuda:0"
 DEFAULT_DTYPE = "bfloat16"
 DEFAULT_LANGUAGE = "English"
 EVAL_WORKER_PATH = Path(__file__).resolve().with_name("eval_worker.py")
+TRAIN_WORKER_PATH = Path(__file__).resolve().with_name("train_worker.py")
 
 DEFAULT_EVAL_PROMPTS: tuple[str, ...] = (
     "Welcome to the studio check. Every sentence should sound natural, balanced, and clear.",
@@ -49,6 +50,7 @@ DEFAULT_EVAL_PROMPTS: tuple[str, ...] = (
 _CHECKPOINT_DIR_RE = re.compile(r"\Acheckpoint-epoch-(\d+)\Z")
 
 _CUDA_PROBE_SCRIPT = """
+import contextlib
 import importlib.metadata
 import json
 import sys
@@ -69,41 +71,42 @@ payload = {
     "error": None,
 }
 
-try:
-    import torch
-
-    payload["torch_available"] = True
-    payload["torch_version"] = getattr(torch, "__version__", None)
-    payload["cuda_version"] = getattr(getattr(torch, "version", None), "cuda", None)
-    cuda_ok = bool(torch.cuda.is_available())
-    payload["cuda_available"] = cuda_ok
-    if cuda_ok:
-        count = int(torch.cuda.device_count())
-        payload["device_count"] = count
-        if count > 0:
-            props = torch.cuda.get_device_properties(0)
-            payload["gpu_name"] = str(props.name)
-            payload["vram_gb"] = round(float(props.total_memory) / (1024 ** 3), 2)
-            a = torch.randn((16, 16), device="cuda:0", dtype=torch.bfloat16)
-            b = torch.randn((16, 16), device="cuda:0", dtype=torch.bfloat16)
-            c = a @ b
-            torch.cuda.synchronize()
-            payload["matmul_ok"] = tuple(c.shape) == (16, 16)
-except Exception as exc:
-    payload["error"] = f"torch probe failed: {exc}"
-
-try:
-    import qwen_tts  # noqa: F401
-
-    payload["qwen_tts_available"] = True
+with contextlib.redirect_stdout(sys.stderr):
     try:
-        payload["qwen_tts_version"] = importlib.metadata.version("qwen-tts")
-    except Exception:
-        payload["qwen_tts_version"] = getattr(qwen_tts, "__version__", "installed")
-except Exception as exc:
-    existing = payload["error"]
-    msg = f"qwen_tts import failed: {exc}"
-    payload["error"] = f"{existing}; {msg}" if existing else msg
+        import torch
+
+        payload["torch_available"] = True
+        payload["torch_version"] = getattr(torch, "__version__", None)
+        payload["cuda_version"] = getattr(getattr(torch, "version", None), "cuda", None)
+        cuda_ok = bool(torch.cuda.is_available())
+        payload["cuda_available"] = cuda_ok
+        if cuda_ok:
+            count = int(torch.cuda.device_count())
+            payload["device_count"] = count
+            if count > 0:
+                props = torch.cuda.get_device_properties(0)
+                payload["gpu_name"] = str(props.name)
+                payload["vram_gb"] = round(float(props.total_memory) / (1024 ** 3), 2)
+                a = torch.randn((16, 16), device="cuda:0", dtype=torch.bfloat16)
+                b = torch.randn((16, 16), device="cuda:0", dtype=torch.bfloat16)
+                c = a @ b
+                torch.cuda.synchronize()
+                payload["matmul_ok"] = tuple(c.shape) == (16, 16)
+    except Exception as exc:
+        payload["error"] = f"torch probe failed: {exc}"
+
+    try:
+        import qwen_tts  # noqa: F401
+
+        payload["qwen_tts_available"] = True
+        try:
+            payload["qwen_tts_version"] = importlib.metadata.version("qwen-tts")
+        except Exception:
+            payload["qwen_tts_version"] = getattr(qwen_tts, "__version__", "installed")
+    except Exception as exc:
+        existing = payload["error"]
+        msg = f"qwen_tts import failed: {exc}"
+        payload["error"] = f"{existing}; {msg}" if existing else msg
 
 print(json.dumps(payload))
 """.strip()
@@ -302,6 +305,31 @@ def validate_raw_manifest(input_jsonl: str | os.PathLike[str]) -> int:
     return len(lines)
 
 
+def _parse_probe_payload(stdout: str, py_exec: str) -> dict[str, object]:
+    """Parse the probe JSON object, tolerating warning lines before the final JSON line."""
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as first_exc:
+        non_empty_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        if len(non_empty_lines) >= 2:
+            try:
+                payload = json.loads(non_empty_lines[-1])
+            except json.JSONDecodeError as exc:
+                raise CudaPipelineError(
+                    f"CUDA environment probe returned invalid JSON from {py_exec}: {exc}"
+                ) from exc
+        else:
+            raise CudaPipelineError(
+                f"CUDA environment probe returned invalid JSON from {py_exec}: {first_exc}"
+            ) from first_exc
+
+    if not isinstance(payload, dict):
+        raise CudaPipelineError(
+            f"CUDA environment probe returned {type(payload).__name__} instead of a JSON object"
+        )
+    return payload
+
+
 def verify_env(
     *,
     python_executable: str | os.PathLike[str] | None = None,
@@ -334,17 +362,7 @@ def verify_env(
             f"{detail}. Run `bash scripts/setup-cuda.sh` to provision the CUDA environment."
         )
 
-    try:
-        payload = json.loads(probe_result.stdout)
-    except json.JSONDecodeError as exc:
-        raise CudaPipelineError(
-            f"CUDA environment probe returned invalid JSON from {py_exec}: {exc}"
-        ) from exc
-
-    if not isinstance(payload, dict):
-        raise CudaPipelineError(
-            f"CUDA environment probe returned {type(payload).__name__} instead of a JSON object"
-        )
+    payload = _parse_probe_payload(probe_result.stdout, py_exec)
 
     failures: list[str] = []
 
@@ -588,7 +606,10 @@ def train_model(
 
     cmd = (
         py_exec,
+        str(TRAIN_WORKER_PATH),
+        "--train-script",
         str(train_script),
+        "--",
         "--init_model_path",
         resolved_cfg.base_model,
         "--output_model_path",
