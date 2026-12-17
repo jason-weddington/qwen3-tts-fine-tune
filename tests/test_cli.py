@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -19,8 +20,24 @@ from qwen3_tts_ft import (
     load_config,
     save_config,
 )
+from qwen3_tts_ft.audio import write_pcm16_wav
 from qwen3_tts_ft.cli import WAVE2_SUBCOMMANDS, main
 from qwen3_tts_ft.mlx_export import EXPORT_REPORT_FILENAME, build_voice_cli_command
+from qwen3_tts_ft.record import CaptureBackendUnavailableError
+
+
+def _clean_audio(duration_sec: float, sample_rate: int = 24000) -> np.ndarray:
+    pause = 0.6
+    half_pause = round((pause / 2.0) * sample_rate)
+    n_speech = round((duration_sec - pause) * sample_rate)
+    t = np.arange(n_speech, dtype=np.float64) / float(sample_rate)
+    return np.concatenate(
+        [
+            np.zeros(half_pause, dtype=np.float64),
+            0.25 * np.sin(2.0 * np.pi * 220.0 * t),
+            np.zeros(half_pause, dtype=np.float64),
+        ]
+    )
 
 
 def test_cli_init_generates_generic_valid_voice_toml(
@@ -84,8 +101,10 @@ def test_export_mlx_is_not_a_wave2_stub() -> None:
     assert "export-mlx" not in WAVE2_SUBCOMMANDS
 
 
-def test_wave2_subcommands_contains_only_remaining_stubs() -> None:
-    assert WAVE2_SUBCOMMANDS == ("curate", "record")
+def test_curate_and_record_removed_from_wave2_stubs() -> None:
+    assert "curate" not in WAVE2_SUBCOMMANDS
+    assert "record" not in WAVE2_SUBCOMMANDS
+    assert WAVE2_SUBCOMMANDS == ()
 
 
 @pytest.mark.parametrize("subcommand", WAVE2_SUBCOMMANDS)
@@ -98,6 +117,142 @@ def test_wave2_stub_subcommands_return_nonzero_with_stderr_message(
     captured = capsys.readouterr()
     assert subcommand in captured.err
     assert "not yet implemented" in captured.err
+
+
+def test_cli_curate_reads_voice_toml_and_honors_overrides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = tmp_path / "voice.toml"
+    save_config(VoiceRunConfig(speaker_name="studio_voice", sample_rate=48000), cfg_path)
+
+    src = tmp_path / "raw_clips"
+    src.mkdir()
+    write_pcm16_wav(src / "clip1.wav", _clean_audio(5.5, 24000), 24000)
+    (src / "clip1.txt").write_text("CLI curated utterance.", encoding="utf-8")
+
+    out_48k = tmp_path / "curated_48k"
+    exit_code = main(
+        [
+            "curate",
+            "--config",
+            str(cfg_path),
+            "--source",
+            str(src),
+            "--output",
+            str(out_48k),
+            "--no-split-long",
+            "--target-minutes",
+            "5.0",
+            "--min-snr-db",
+            "15.0",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "Curated 1 clip(s)" in captured.out
+
+    report = json.loads((out_48k / "curation_report.json").read_text(encoding="utf-8"))
+    assert report["speaker_name"] == "studio_voice"
+    assert report["sample_rate"] == 48000
+    assert soundfile.info(str(out_48k / "ref.wav")).samplerate == 48000
+
+    out_24k = tmp_path / "curated_24k"
+    override_code = main(
+        [
+            "curate",
+            "--config",
+            str(cfg_path),
+            "--source",
+            str(src),
+            "--output",
+            str(out_24k),
+            "--sample-rate",
+            "24000",
+            "--speaker",
+            "override_voice",
+        ]
+    )
+    assert override_code == 0
+    report_24k = json.loads((out_24k / "curation_report.json").read_text(encoding="utf-8"))
+    assert report_24k["speaker_name"] == "override_voice"
+    assert report_24k["sample_rate"] == 24000
+    assert soundfile.info(str(out_24k / "ref.wav")).samplerate == 24000
+
+
+def test_cli_curate_fails_closed_on_missing_source_or_zero_survivors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing_code = main(
+        ["curate", "--source", str(tmp_path / "missing"), "--output", str(tmp_path / "out")]
+    )
+    assert missing_code != 0
+    assert capsys.readouterr().err != ""
+
+    empty_src = tmp_path / "empty_src"
+    empty_src.mkdir()
+    zero_code = main(["curate", "--source", str(empty_src), "--output", str(tmp_path / "out2")])
+    assert zero_code != 0
+    assert "0 clips survived" in capsys.readouterr().err
+
+
+def test_cli_record_wires_config_and_overrides_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "voice.toml"
+    save_config(VoiceRunConfig(speaker_name="rec_speaker", sample_rate=48000), cfg_path)
+    prompts_file = tmp_path / "prompts.txt"
+    prompts_file.write_text("Custom prompt line.\n", encoding="utf-8")
+
+    captured_configs: list[object] = []
+
+    def _fake_session(record_cfg: object) -> object:
+        captured_configs.append(record_cfg)
+        out_dir = record_cfg.output_dir  # type: ignore[attr-defined]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest = out_dir / "train_raw.jsonl"
+        manifest.write_text('{"audio": "a.wav", "text": "x", "ref_audio": "r.wav"}\n')
+        return type(
+            "FakeRes",
+            (),
+            {
+                "accepted_count": 1,
+                "total_duration_sec": 6.0,
+                "manifest_path": manifest,
+            },
+        )()
+
+    monkeypatch.setattr("qwen3_tts_ft.cli.run_recording_session", _fake_session)
+    out_dir = tmp_path / "rec_out"
+    code = main(
+        [
+            "record",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_dir),
+            "--prompts",
+            str(prompts_file),
+        ]
+    )
+    assert code == 0
+    assert "Saved 1 take(s)" in capsys.readouterr().out
+    assert len(captured_configs) == 1
+    assert captured_configs[0].sample_rate == 48000  # type: ignore[attr-defined]
+    assert captured_configs[0].speaker_name == "rec_speaker"  # type: ignore[attr-defined]
+    assert captured_configs[0].prompts_path == prompts_file  # type: ignore[attr-defined]
+
+    def _raise_unavailable(_cfg: object) -> object:
+        raise CaptureBackendUnavailableError("no audio device")
+
+    monkeypatch.setattr("qwen3_tts_ft.cli.run_recording_session", _raise_unavailable)
+    fail_code = main(["record", "--output", str(out_dir), "--sample-rate", "24000"])
+    assert fail_code != 0
+    assert "no audio device" in capsys.readouterr().err
+
+    for forbidden in ("torch", "qwen_tts", "mlx", "mlx_audio", "flash_attn", "sounddevice"):
+        assert forbidden not in sys.modules
 
 
 def test_cli_verify_env_delegates_and_handles_failures(
@@ -291,7 +446,6 @@ def test_cli_train_loads_config_overrides_and_reports_errors(
     assert isinstance(recorded["config"], VoiceRunConfig)
     assert "cli_voice" in capsys.readouterr().out
 
-    # Invalid config path fails cleanly with non-zero exit + stderr
     bad_cfg = tmp_path / "missing_voice.toml"
     missing_code = main(
         [
@@ -546,12 +700,10 @@ def test_cli_export_mlx_failure_paths_return_nonzero_with_stderr(
     ckpt = _make_cli_checkpoint(tmp_path / "ckpt", "narrator_01")
     out_dir = tmp_path / "out"
 
-    # Missing both --config and --speaker-name
     code = main(["export-mlx", "--checkpoint", str(ckpt), "--output-dir", str(out_dir)])
     assert code != 0
     assert "speaker" in capsys.readouterr().err.lower()
 
-    # Missing config file
     code = main(
         [
             "export-mlx",
@@ -566,7 +718,6 @@ def test_cli_export_mlx_failure_paths_return_nonzero_with_stderr(
     assert code != 0
     assert capsys.readouterr().err != ""
 
-    # Malformed config file
     bad_cfg = tmp_path / "bad.toml"
     bad_cfg.write_text('speaker_name = "broken\n', encoding="utf-8")
     code = main(
@@ -583,7 +734,6 @@ def test_cli_export_mlx_failure_paths_return_nonzero_with_stderr(
     assert code != 0
     assert capsys.readouterr().err != ""
 
-    # Invalid --bits
     code = main(
         [
             "export-mlx",
@@ -600,7 +750,6 @@ def test_cli_export_mlx_failure_paths_return_nonzero_with_stderr(
     assert code != 0
     assert "--bits" in capsys.readouterr().err
 
-    # Speaker mismatch validation error
     code = main(
         [
             "export-mlx",
@@ -616,7 +765,6 @@ def test_cli_export_mlx_failure_paths_return_nonzero_with_stderr(
     assert code != 0
     assert "wrong_speaker" in capsys.readouterr().err
 
-    # Subprocess execution failure
     code = main(
         [
             "export-mlx",

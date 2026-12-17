@@ -18,6 +18,9 @@ from qwen3_tts_ft import (
     load_config,
     save_config,
 )
+from qwen3_tts_ft.audio import AudioError
+from qwen3_tts_ft.config import DEFAULT_SAMPLE_RATE
+from qwen3_tts_ft.curate import CurateConfig, CurationError, curate_dataset
 from qwen3_tts_ft.mlx_export import (
     DEFAULT_SMOKE_PREFIX,
     DEFAULT_SMOKE_TEXT,
@@ -26,17 +29,36 @@ from qwen3_tts_ft.mlx_export import (
     export_mlx,
     parse_export_bits,
 )
+from qwen3_tts_ft.record import RecordConfig, RecordError, run_recording_session
 
-WAVE2_SUBCOMMANDS: tuple[str, ...] = (
-    "curate",
-    "record",
-)
+WAVE2_SUBCOMMANDS: tuple[str, ...] = ()
 
 
 def _load_optional_config(path: Path | None) -> VoiceRunConfig | None:
     if path is None:
         return None
     return load_config(path)
+
+
+def _resolve_voice_defaults(
+    config_path: Path | None,
+    speaker_override: str | None,
+    sample_rate_override: int | None,
+) -> tuple[str, int]:
+    if config_path is not None:
+        if not config_path.is_file():
+            raise ConfigError(f"Config file not found: {config_path}")
+        cfg = load_config(config_path)
+        speaker = speaker_override if speaker_override is not None else cfg.speaker_name
+        sample_rate = sample_rate_override if sample_rate_override is not None else cfg.sample_rate
+    else:
+        speaker = speaker_override if speaker_override is not None else "custom_speaker"
+        sample_rate = (
+            sample_rate_override if sample_rate_override is not None else DEFAULT_SAMPLE_RATE
+        )
+
+    validated = VoiceRunConfig(speaker_name=speaker, sample_rate=sample_rate)
+    return validated.speaker_name, validated.sample_rate
 
 
 def _handle_init(args: argparse.Namespace) -> int:
@@ -59,6 +81,80 @@ def _handle_init(args: argparse.Namespace) -> int:
         return 1
 
     print(f"Wrote starter voice config to {written}")
+    return 0
+
+
+def _handle_curate(args: argparse.Namespace) -> int:
+    try:
+        speaker_name, sample_rate = _resolve_voice_defaults(
+            args.config,
+            args.speaker,
+            args.sample_rate,
+        )
+        curate_cfg = CurateConfig(
+            source_dir=args.source,
+            output_dir=args.output,
+            speaker_name=speaker_name,
+            sample_rate=sample_rate,
+            target_minutes=args.target_minutes,
+            min_duration_sec=args.min_duration_sec,
+            max_duration_sec=args.max_duration_sec,
+            min_snr_db=args.min_snr_db,
+            max_clipping_ratio=args.max_clipping_ratio,
+            allow_lossy=args.allow_lossy,
+            split_long=args.split_long,
+            edge_pad_sec=args.edge_pad_sec,
+            ref_audio=args.ref_audio,
+            transcribe_cmd=args.transcribe_cmd,
+        )
+        result = curate_dataset(curate_cfg)
+    except (ConfigError, CurationError, AudioError, OSError) as exc:
+        print(f"Error: curation failed: {exc}", file=sys.stderr)
+        return 1
+
+    if result.selected_count == 0:
+        print(
+            f"Error: 0 clips survived curation (see {result.report_path}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"Curated {result.selected_count} clip(s) "
+        f"({result.total_duration_sec / 60.0:.2f} min) into {result.manifest_path}"
+    )
+    return 0
+
+
+def _handle_record(args: argparse.Namespace) -> int:
+    try:
+        speaker_name, sample_rate = _resolve_voice_defaults(
+            args.config,
+            args.speaker,
+            args.sample_rate,
+        )
+        record_cfg = RecordConfig(
+            output_dir=args.output,
+            speaker_name=speaker_name,
+            sample_rate=sample_rate,
+            prompts_path=args.prompts,
+            duration_sec=args.duration_sec,
+            min_snr_db=args.min_snr_db,
+            max_clipping_ratio=args.max_clipping_ratio,
+        )
+        result = run_recording_session(record_cfg)
+    except (ConfigError, RecordError, AudioError, OSError) as exc:
+        print(f"Error: recording failed: {exc}", file=sys.stderr)
+        return 1
+
+    if result.accepted_count == 0:
+        print("Error: no takes were accepted.", file=sys.stderr)
+        return 1
+
+    print(
+        f"Saved {result.accepted_count} take(s) "
+        f"({result.total_duration_sec / 60.0:.2f} min) to {result.manifest_path}"
+    )
     return 0
 
 
@@ -277,6 +373,161 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init_parser.set_defaults(handler=_handle_init)
 
+    curate_parser = subparsers.add_parser(
+        "curate",
+        help="Curate Scriber or WAV/FLAC archives into train_raw.jsonl and ref.wav.",
+    )
+    curate_parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional voice.toml supplying default speaker_name and sample_rate.",
+    )
+    curate_parser.add_argument(
+        "-s",
+        "--source",
+        type=Path,
+        required=True,
+        help="Source Scriber root/library directory or generic WAV/FLAC directory.",
+    )
+    curate_parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Destination directory for curated clips, ref.wav, manifest, and report.",
+    )
+    curate_parser.add_argument(
+        "--speaker",
+        type=str,
+        default=None,
+        help="Override speaker_name from voice.toml.",
+    )
+    curate_parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=None,
+        help="Override target sample_rate (24000 or 48000 Hz).",
+    )
+    curate_parser.add_argument(
+        "--target-minutes",
+        type=float,
+        default=20.0,
+        help="Maximum curated speech duration in minutes (default: 20.0).",
+    )
+    curate_parser.add_argument(
+        "--min-duration-sec",
+        type=float,
+        default=2.0,
+        help="Minimum accepted clip duration in seconds (default: 2.0).",
+    )
+    curate_parser.add_argument(
+        "--max-duration-sec",
+        type=float,
+        default=12.0,
+        help="Maximum accepted clip duration in seconds (default: 12.0).",
+    )
+    curate_parser.add_argument(
+        "--min-snr-db",
+        type=float,
+        default=18.0,
+        help="Minimum estimated SNR in dB (default: 18.0).",
+    )
+    curate_parser.add_argument(
+        "--max-clipping-ratio",
+        type=float,
+        default=0.001,
+        help="Maximum allowed clipped sample ratio (default: 0.001).",
+    )
+    curate_parser.add_argument(
+        "--allow-lossy",
+        action="store_true",
+        default=False,
+        help="Allow decoding lossy .m4a audio via ffmpeg/afconvert.",
+    )
+    curate_parser.add_argument(
+        "--split-long",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Split clips exceeding max_duration_sec at quiet silence valleys (default: enabled).",
+    )
+    curate_parser.add_argument(
+        "--edge-pad-sec",
+        type=float,
+        default=0.08,
+        help="Padding kept around speech boundaries when splitting long clips (default: 0.08).",
+    )
+    curate_parser.add_argument(
+        "--transcribe-cmd",
+        type=str,
+        default=None,
+        help="External command template for transcribing multi-segment or split sub-clips.",
+    )
+    curate_parser.add_argument(
+        "--ref-audio",
+        type=Path,
+        default=None,
+        help="Optional explicit reference audio path to resample into ref.wav.",
+    )
+    curate_parser.set_defaults(handler=_handle_curate)
+
+    record_parser = subparsers.add_parser(
+        "record",
+        help="Run guided native 24/48 kHz prompt recording into train_raw.jsonl and ref.wav.",
+    )
+    record_parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional voice.toml supplying default speaker_name and sample_rate.",
+    )
+    record_parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="Destination directory for recorded takes, ref.wav, and train_raw.jsonl.",
+    )
+    record_parser.add_argument(
+        "--speaker",
+        type=str,
+        default=None,
+        help="Override speaker_name from voice.toml.",
+    )
+    record_parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=None,
+        help="Override capture sample rate (24000 or 48000 Hz).",
+    )
+    record_parser.add_argument(
+        "--prompts",
+        type=Path,
+        default=None,
+        help="Optional custom prompts file (.txt or .jsonl).",
+    )
+    record_parser.add_argument(
+        "--duration-sec",
+        type=float,
+        default=8.0,
+        help="Capture duration per take in seconds (default: 8.0).",
+    )
+    record_parser.add_argument(
+        "--min-snr-db",
+        type=float,
+        default=18.0,
+        help="Minimum estimated SNR threshold for quality warnings (default: 18.0).",
+    )
+    record_parser.add_argument(
+        "--max-clipping-ratio",
+        type=float,
+        default=0.001,
+        help="Maximum clipping ratio threshold for quality warnings (default: 0.001).",
+    )
+    record_parser.set_defaults(handler=_handle_record)
+
     verify_parser = subparsers.add_parser(
         "verify-env",
         help="Verify CUDA 12.8 virtual environment, PyTorch, qwen-tts, and Qwen3-TTS scripts.",
@@ -482,10 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export_parser.set_defaults(handler=_handle_export_mlx)
 
-    stub_help = {
-        "curate": "Curate and score audio clips into a training manifest (not yet implemented).",
-        "record": "Run guided 24/48 kHz prompt recording (not yet implemented).",
-    }
+    stub_help: dict[str, str] = {}
     for name in WAVE2_SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=stub_help[name])
         sub.set_defaults(handler=_handle_unimplemented)
