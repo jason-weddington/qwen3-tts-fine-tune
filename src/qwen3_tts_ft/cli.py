@@ -14,6 +14,7 @@ from qwen3_tts_ft import (
     SubprocessRunner,
     VoiceRunConfig,
     __version__,
+    cuda,
     load_config,
     save_config,
 )
@@ -29,11 +30,13 @@ from qwen3_tts_ft.mlx_export import (
 WAVE2_SUBCOMMANDS: tuple[str, ...] = (
     "curate",
     "record",
-    "prepare",
-    "train",
-    "eval-epochs",
-    "verify-env",
 )
+
+
+def _load_optional_config(path: Path | None) -> VoiceRunConfig | None:
+    if path is None:
+        return None
+    return load_config(path)
 
 
 def _handle_init(args: argparse.Namespace) -> int:
@@ -59,11 +62,105 @@ def _handle_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_verify_env(args: argparse.Namespace) -> int:
+    try:
+        _load_optional_config(args.config)
+        result = cuda.verify_env(
+            python_executable=args.python,
+            cuda_venv=args.cuda_venv,
+            qwen3_tts_repo=args.qwen3_tts_repo,
+        )
+    except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Verified CUDA env: python={result.python_version} torch={result.torch_version} "
+        f"cuda={result.cuda_version or 'unknown'} qwen_tts={result.qwen_tts_version} "
+        f"gpu={result.gpu_name} ({result.vram_gb:.2f} GiB)"
+    )
+    return 0
+
+
+def _handle_prepare(args: argparse.Namespace) -> int:
+    try:
+        config = _load_optional_config(args.config)
+        result = cuda.prepare_dataset(
+            args.input_jsonl,
+            args.output_jsonl,
+            config=config,
+            tokenizer_model=args.tokenizer_model,
+            device=args.device,
+            python_executable=args.python,
+            cuda_venv=args.cuda_venv,
+            qwen3_tts_repo=args.qwen3_tts_repo,
+        )
+    except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Prepared {result.record_count} record(s) into {result.output_jsonl}")
+    return 0
+
+
+def _handle_train(args: argparse.Namespace) -> int:
+    try:
+        config = _load_optional_config(args.config)
+        result = cuda.train_model(
+            args.train_jsonl,
+            args.output_model_path,
+            config=config,
+            speaker_name=args.speaker,
+            init_model_path=args.init_model_path,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            num_epochs=args.num_epochs,
+            extra_args=tuple(args.extra_arg or ()),
+            python_executable=args.python,
+            cuda_venv=args.cuda_venv,
+            qwen3_tts_repo=args.qwen3_tts_repo,
+        )
+    except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Training finished for speaker '{result.speaker_name}'; "
+        f"metadata saved to {result.metadata_path}"
+    )
+    return 0
+
+
+def _handle_eval_epochs(args: argparse.Namespace) -> int:
+    try:
+        config = _load_optional_config(args.config)
+        prompts = tuple(args.prompt) if args.prompt is not None else None
+        result = cuda.eval_epochs(
+            args.checkpoints_dir,
+            args.output_dir,
+            config=config,
+            speaker_name=args.speaker,
+            prompts=prompts,
+            language=args.language,
+            device=args.device,
+            dtype=args.dtype,
+            python_executable=args.python,
+            cuda_venv=args.cuda_venv,
+        )
+    except (ConfigError, cuda.CudaPipelineError, CommandExecutionError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Evaluated {len(result.epochs)} epoch checkpoint(s) for '{result.speaker_name}'; "
+        f"report written to {result.report_path}"
+    )
+    return 0
+
+
 def _handle_export_mlx(args: argparse.Namespace) -> int:
     try:
-        config: VoiceRunConfig | None = None
-        if args.config is not None:
-            config = load_config(args.config)
+        config = _load_optional_config(args.config)
 
         speaker_name: str | None = (
             args.speaker_name
@@ -113,6 +210,34 @@ def _handle_unimplemented(args: argparse.Namespace) -> int:
     return 1
 
 
+def _add_cuda_env_flags(parser: argparse.ArgumentParser, *, include_repo: bool = True) -> None:
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional path to voice.toml configuration file.",
+    )
+    parser.add_argument(
+        "--cuda-venv",
+        type=Path,
+        default=None,
+        help="Path to the isolated CUDA virtual environment (default: CUDA_VENV or .venv-cuda).",
+    )
+    parser.add_argument(
+        "--python",
+        type=str,
+        default=None,
+        help="Explicit Python executable path inside the CUDA environment.",
+    )
+    if include_repo:
+        parser.add_argument(
+            "--qwen3-tts-repo",
+            type=Path,
+            default=cuda.DEFAULT_QWEN3_TTS_REPO_DIR,
+            help="Path to local QwenLM/Qwen3-TTS checkout (default: vendor/Qwen3-TTS).",
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level argparse parser for qwen3-tts-ft."""
     parser = argparse.ArgumentParser(
@@ -151,6 +276,151 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite the output file if it already exists.",
     )
     init_parser.set_defaults(handler=_handle_init)
+
+    verify_parser = subparsers.add_parser(
+        "verify-env",
+        help="Verify CUDA 12.8 virtual environment, PyTorch, qwen-tts, and Qwen3-TTS scripts.",
+    )
+    _add_cuda_env_flags(verify_parser, include_repo=True)
+    verify_parser.set_defaults(handler=_handle_verify_env)
+
+    prepare_parser = subparsers.add_parser(
+        "prepare",
+        help="Validate raw JSONL manifest and run QwenLM/Qwen3-TTS prepare_data.py.",
+    )
+    prepare_parser.add_argument(
+        "--input-jsonl",
+        type=Path,
+        required=True,
+        help="Input raw training JSONL manifest.",
+    )
+    prepare_parser.add_argument(
+        "--output-jsonl",
+        type=Path,
+        required=True,
+        help="Destination JSONL path with 12Hz audio codes.",
+    )
+    prepare_parser.add_argument(
+        "--tokenizer-model",
+        type=str,
+        default=None,
+        help="Override tokenizer model ID or path.",
+    )
+    prepare_parser.add_argument(
+        "--device",
+        type=str,
+        default=cuda.DEFAULT_DEVICE,
+        help=f"Target PyTorch device for tokenizer encoding (default: {cuda.DEFAULT_DEVICE}).",
+    )
+    _add_cuda_env_flags(prepare_parser, include_repo=True)
+    prepare_parser.set_defaults(handler=_handle_prepare)
+
+    train_parser = subparsers.add_parser(
+        "train",
+        help="Launch QwenLM/Qwen3-TTS sft_12hz.py fine-tuning in the CUDA environment.",
+    )
+    train_parser.add_argument(
+        "--train-jsonl",
+        type=Path,
+        required=True,
+        help="Prepared training JSONL file produced by prepare_data.py.",
+    )
+    train_parser.add_argument(
+        "--output-model-path",
+        type=Path,
+        required=True,
+        help="Directory where epoch checkpoints and run_metadata.json will be written.",
+    )
+    train_parser.add_argument(
+        "--speaker",
+        type=str,
+        default=None,
+        help="Speaker identifier (overrides voice.toml speaker_name).",
+    )
+    train_parser.add_argument(
+        "--init-model-path",
+        type=str,
+        default=None,
+        help="Initial base model ID or path (overrides voice.toml base_model).",
+    )
+    train_parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Training batch size (overrides voice.toml batch_size).",
+    )
+    train_parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Learning rate (overrides voice.toml learning_rate).",
+    )
+    train_parser.add_argument(
+        "--num-epochs",
+        type=int,
+        default=None,
+        help="Number of training epochs (overrides voice.toml num_epochs).",
+    )
+    train_parser.add_argument(
+        "--extra-arg",
+        action="append",
+        default=None,
+        help=(
+            "Extra CLI token passed verbatim to sft_12hz.py "
+            "(repeatable; use --extra-arg=--flag for dash-prefixed values)."
+        ),
+    )
+    _add_cuda_env_flags(train_parser, include_repo=True)
+    train_parser.set_defaults(handler=_handle_train)
+
+    eval_parser = subparsers.add_parser(
+        "eval-epochs",
+        help="Synthesize evaluation WAVs across all checkpoint-epoch-<N> directories.",
+    )
+    eval_parser.add_argument(
+        "--checkpoints-dir",
+        type=Path,
+        required=True,
+        help="Directory containing checkpoint-epoch-<N> subdirectories.",
+    )
+    eval_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Directory where epoch-<N> WAV folders and eval_report.json will be written.",
+    )
+    eval_parser.add_argument(
+        "--speaker",
+        type=str,
+        default=None,
+        help="Speaker identifier (overrides voice.toml speaker_name).",
+    )
+    eval_parser.add_argument(
+        "--prompt",
+        action="append",
+        default=None,
+        help="Evaluation prompt text (repeatable; defaults to built-in prompt suite).",
+    )
+    eval_parser.add_argument(
+        "--language",
+        type=str,
+        default=cuda.DEFAULT_LANGUAGE,
+        help=f"Synthesis language (default: {cuda.DEFAULT_LANGUAGE}).",
+    )
+    eval_parser.add_argument(
+        "--device",
+        type=str,
+        default=cuda.DEFAULT_DEVICE,
+        help=f"Torch device map (default: {cuda.DEFAULT_DEVICE}).",
+    )
+    eval_parser.add_argument(
+        "--dtype",
+        choices=("bfloat16", "float16", "float32"),
+        default=cuda.DEFAULT_DTYPE,
+        help=f"Model dtype (default: {cuda.DEFAULT_DTYPE}).",
+    )
+    _add_cuda_env_flags(eval_parser, include_repo=False)
+    eval_parser.set_defaults(handler=_handle_eval_epochs)
 
     export_parser = subparsers.add_parser(
         "export-mlx",
@@ -215,10 +485,6 @@ def build_parser() -> argparse.ArgumentParser:
     stub_help = {
         "curate": "Curate and score audio clips into a training manifest (not yet implemented).",
         "record": "Run guided 24/48 kHz prompt recording (not yet implemented).",
-        "prepare": "Prepare 12Hz audio codes via Qwen3-TTS tokenizer (not yet implemented).",
-        "train": "Launch CUDA SFT fine-tuning (not yet implemented).",
-        "eval-epochs": "Synthesize validation prompts across saved epochs (not yet implemented).",
-        "verify-env": "Verify local CUDA or MLX runtime environment (not yet implemented).",
     }
     for name in WAVE2_SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=stub_help[name])

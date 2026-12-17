@@ -15,6 +15,7 @@ from qwen3_tts_ft import (
     CommandExecutionError,
     CommandResult,
     VoiceRunConfig,
+    cuda,
     load_config,
     save_config,
 )
@@ -83,6 +84,10 @@ def test_export_mlx_is_not_a_wave2_stub() -> None:
     assert "export-mlx" not in WAVE2_SUBCOMMANDS
 
 
+def test_wave2_subcommands_contains_only_remaining_stubs() -> None:
+    assert WAVE2_SUBCOMMANDS == ("curate", "record")
+
+
 @pytest.mark.parametrize("subcommand", WAVE2_SUBCOMMANDS)
 def test_wave2_stub_subcommands_return_nonzero_with_stderr_message(
     subcommand: str, capsys: pytest.CaptureFixture[str]
@@ -93,6 +98,283 @@ def test_wave2_stub_subcommands_return_nonzero_with_stderr_message(
     captured = capsys.readouterr()
     assert subcommand in captured.err
     assert "not yet implemented" in captured.err
+
+
+def test_cli_verify_env_delegates_and_handles_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _fake_verify_env(**kwargs: object) -> cuda.EnvVerifyResult:
+        captured_kwargs.update(kwargs)
+        return cuda.EnvVerifyResult(
+            python_executable="/opt/cuda/bin/python",
+            python_version="3.12.8",
+            torch_version="2.7.0+cu128",
+            cuda_version="12.8",
+            qwen_tts_version="0.1.0",
+            gpu_name="RTX PRO 6000",
+            vram_gb=96.0,
+            device_count=1,
+            matmul_ok=True,
+            prepare_script=tmp_path / "prepare_data.py",
+            train_script=tmp_path / "sft_12hz.py",
+        )
+
+    monkeypatch.setattr(cuda, "verify_env", _fake_verify_env)
+
+    exit_code = main(
+        [
+            "verify-env",
+            "--python",
+            "/opt/cuda/bin/python",
+            "--qwen3-tts-repo",
+            str(tmp_path / "Qwen3-TTS"),
+        ]
+    )
+    assert exit_code == 0
+    assert captured_kwargs["python_executable"] == "/opt/cuda/bin/python"
+    assert captured_kwargs["qwen3_tts_repo"] == tmp_path / "Qwen3-TTS"
+    out = capsys.readouterr().out
+    assert "RTX PRO 6000" in out
+
+    def _fail_verify_env(**_kwargs: object) -> cuda.EnvVerifyResult:
+        raise cuda.CudaPipelineError("CUDA missing")
+
+    monkeypatch.setattr(cuda, "verify_env", _fail_verify_env)
+    fail_code = main(["verify-env"])
+    assert fail_code != 0
+    assert "CUDA missing" in capsys.readouterr().err
+
+
+def test_cli_prepare_loads_config_with_overrides_and_handles_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "voice.toml"
+    save_config(
+        VoiceRunConfig(speaker_name="speaker_cfg", tokenizer_model="Org/Tokenizer-Config"),
+        cfg_path,
+    )
+    in_jsonl = tmp_path / "raw.jsonl"
+    out_jsonl = tmp_path / "codes.jsonl"
+    recorded: dict[str, object] = {}
+
+    def _fake_prepare(
+        input_jsonl: Path,
+        output_jsonl: Path,
+        **kwargs: object,
+    ) -> cuda.PrepareResult:
+        recorded["input_jsonl"] = input_jsonl
+        recorded["output_jsonl"] = output_jsonl
+        recorded.update(kwargs)
+        return cuda.PrepareResult(
+            input_jsonl=input_jsonl,
+            output_jsonl=output_jsonl,
+            record_count=3,
+            tokenizer_model="Org/Tokenizer-Override",
+            device="cuda:1",
+            command=("python", "prepare_data.py"),
+        )
+
+    monkeypatch.setattr(cuda, "prepare_dataset", _fake_prepare)
+    exit_code = main(
+        [
+            "prepare",
+            "--config",
+            str(cfg_path),
+            "--input-jsonl",
+            str(in_jsonl),
+            "--output-jsonl",
+            str(out_jsonl),
+            "--tokenizer-model",
+            "Org/Tokenizer-Override",
+            "--device",
+            "cuda:1",
+        ]
+    )
+    assert exit_code == 0
+    assert recorded["input_jsonl"] == in_jsonl
+    assert recorded["output_jsonl"] == out_jsonl
+    assert isinstance(recorded["config"], VoiceRunConfig)
+    assert recorded["tokenizer_model"] == "Org/Tokenizer-Override"
+    assert recorded["device"] == "cuda:1"
+    assert "Prepared 3 record(s)" in capsys.readouterr().out
+
+    def _fail_prepare(*_args: object, **_kwargs: object) -> cuda.PrepareResult:
+        raise CommandExecutionError(
+            CommandResult(args=("prepare_data.py",), returncode=2, stdout="", stderr="bad input")
+        )
+
+    monkeypatch.setattr(cuda, "prepare_dataset", _fail_prepare)
+    fail_code = main(["prepare", "--input-jsonl", str(in_jsonl), "--output-jsonl", str(out_jsonl)])
+    assert fail_code != 0
+    assert "exit code 2" in capsys.readouterr().err
+
+
+def test_cli_train_loads_config_overrides_and_reports_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "voice.toml"
+    save_config(
+        VoiceRunConfig(
+            speaker_name="cfg_voice",
+            base_model="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            learning_rate=2e-6,
+            num_epochs=10,
+            batch_size=2,
+        ),
+        cfg_path,
+    )
+    train_jsonl = tmp_path / "train.jsonl"
+    out_dir = tmp_path / "model_out"
+    recorded: dict[str, object] = {}
+
+    def _fake_train(
+        train_path: Path,
+        output_model_path: Path,
+        **kwargs: object,
+    ) -> cuda.TrainResult:
+        recorded["train_jsonl"] = train_path
+        recorded["output_model_path"] = output_model_path
+        recorded.update(kwargs)
+        return cuda.TrainResult(
+            train_jsonl=train_path,
+            output_model_path=output_model_path,
+            metadata_path=output_model_path / "run_metadata.json",
+            speaker_name="cli_voice",
+            init_model_path="Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+            batch_size=4,
+            learning_rate=1e-5,
+            num_epochs=5,
+            command=("python", "sft_12hz.py"),
+            exit_code=0,
+        )
+
+    monkeypatch.setattr(cuda, "train_model", _fake_train)
+    exit_code = main(
+        [
+            "train",
+            "--config",
+            str(cfg_path),
+            "--train-jsonl",
+            str(train_jsonl),
+            "--output-model-path",
+            str(out_dir),
+            "--speaker",
+            "cli_voice",
+            "--init-model-path",
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+            "--batch-size",
+            "4",
+            "--lr",
+            "1e-5",
+            "--num-epochs",
+            "5",
+            "--extra-arg=--seed",
+            "--extra-arg",
+            "42",
+        ]
+    )
+    assert exit_code == 0
+    assert recorded["speaker_name"] == "cli_voice"
+    assert recorded["init_model_path"] == "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+    assert recorded["batch_size"] == 4
+    assert recorded["lr"] == 1e-5
+    assert recorded["num_epochs"] == 5
+    assert recorded["extra_args"] == ("--seed", "42")
+    assert isinstance(recorded["config"], VoiceRunConfig)
+    assert "cli_voice" in capsys.readouterr().out
+
+    # Invalid config path fails cleanly with non-zero exit + stderr
+    bad_cfg = tmp_path / "missing_voice.toml"
+    missing_code = main(
+        [
+            "train",
+            "--config",
+            str(bad_cfg),
+            "--train-jsonl",
+            str(train_jsonl),
+            "--output-model-path",
+            str(out_dir),
+        ]
+    )
+    assert missing_code != 0
+    assert capsys.readouterr().err != ""
+
+
+def test_cli_eval_epochs_loads_config_and_handles_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "voice.toml"
+    save_config(VoiceRunConfig(speaker_name="eval_voice"), cfg_path)
+    ckpts_dir = tmp_path / "ckpts"
+    eval_dir = tmp_path / "evals"
+    recorded: dict[str, object] = {}
+
+    def _fake_eval(
+        checkpoints_dir: Path,
+        eval_output_dir: Path,
+        **kwargs: object,
+    ) -> cuda.EvalEpochsResult:
+        recorded["checkpoints_dir"] = checkpoints_dir
+        recorded["eval_output_dir"] = eval_output_dir
+        recorded.update(kwargs)
+        return cuda.EvalEpochsResult(
+            checkpoints_dir=checkpoints_dir,
+            eval_output_dir=eval_output_dir,
+            report_path=eval_output_dir / "eval_report.json",
+            speaker_name="eval_voice",
+            prompts=("Prompt one",),
+            epochs=(),
+        )
+
+    monkeypatch.setattr(cuda, "eval_epochs", _fake_eval)
+    exit_code = main(
+        [
+            "eval-epochs",
+            "--config",
+            str(cfg_path),
+            "--checkpoints-dir",
+            str(ckpts_dir),
+            "--output-dir",
+            str(eval_dir),
+            "--prompt",
+            "Prompt one",
+            "--dtype",
+            "float16",
+        ]
+    )
+    assert exit_code == 0
+    assert recorded["prompts"] == ("Prompt one",)
+    assert recorded["dtype"] == "float16"
+    assert isinstance(recorded["config"], VoiceRunConfig)
+    assert "eval_report.json" in capsys.readouterr().out
+
+    def _fail_eval(*_args: object, **_kwargs: object) -> cuda.EvalEpochsResult:
+        raise cuda.CudaPipelineError("no checkpoints found")
+
+    monkeypatch.setattr(cuda, "eval_epochs", _fail_eval)
+    fail_code = main(
+        [
+            "eval-epochs",
+            "--checkpoints-dir",
+            str(ckpts_dir),
+            "--output-dir",
+            str(eval_dir),
+            "--speaker",
+            "eval_voice",
+        ]
+    )
+    assert fail_code != 0
+    assert "no checkpoints found" in capsys.readouterr().err
 
 
 class _CliFakeRunner:
