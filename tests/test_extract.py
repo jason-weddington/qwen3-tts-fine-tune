@@ -520,11 +520,20 @@ def test_speaker_embed_worker_float32_stdout_redirect_and_hygiene(
     spans_file.write_text(json.dumps({"spans": [[0, 16000], [16000, 32000]]}), encoding="utf-8")
 
     load_calls: list[tuple[str, str, object]] = []
-    recorded_inputs: list[tuple[np.dtype[Any], int, int]] = []
+    recorded_inputs: list[tuple[np.dtype[Any], int, bool, bool, int, int]] = []
 
     class _FakeModel:
         def extract_speaker_embedding(self, wav: np.ndarray, sample_rate: int) -> np.ndarray:
-            recorded_inputs.append((wav.dtype, wav.ndim, sample_rate))
+            recorded_inputs.append(
+                (
+                    wav.dtype,
+                    wav.ndim,
+                    bool(wav.flags.c_contiguous),
+                    bool(np.all(np.isfinite(wav))),
+                    int(wav.shape[0]),
+                    sample_rate,
+                )
+            )
             print("NOISY MODEL STDOUT")
             return np.array([3.0, 4.0], dtype=np.float32)
 
@@ -569,7 +578,18 @@ def test_speaker_embed_worker_float32_stdout_redirect_and_hygiene(
     payload = json.loads(captured.out)
     assert len(load_calls) == 1
     assert load_calls[0][0] == speaker_embed_worker.DEFAULT_MODEL
-    assert all(dtype == np.dtype(np.float32) and ndim == 1 for dtype, ndim, _ in recorded_inputs)
+    assert len(recorded_inputs) == 3
+    assert all(
+        dtype == np.dtype(np.float32) and ndim == 1 and is_contig and is_finite and sr_arg == 24000
+        for dtype, ndim, is_contig, is_finite, _, sr_arg in recorded_inputs
+    )
+    assert [length for _, _, _, _, length, _ in recorded_inputs] == [36000, 24000, 24000]
+    assert payload["sample_rate"] == sr
+    assert payload["ref_sample_rate"] == sr
+    assert [(s["start_sample"], s["end_sample"]) for s in payload["spans"]] == [
+        (0, 16000),
+        (16000, 32000),
+    ]
     assert np.allclose(payload["ref_embedding"], [0.6, 0.8])
     assert len(payload["spans"]) == 2
 
@@ -588,6 +608,229 @@ def test_speaker_embed_worker_float32_stdout_redirect_and_hygiene(
     )
     assert bad_exit == 1
     assert capsys.readouterr().err != ""
+
+
+def test_speaker_embed_worker_nested_model_and_missing_extractor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sr = 24000
+    audio_path = tmp_path / "cand.wav"
+    ref_path = tmp_path / "ref.wav"
+    sf.write(audio_path, _speech_wave(1.5, sr), sr)
+    sf.write(ref_path, _speech_wave(1.0, sr), sr)
+    spans_file = tmp_path / "spans.json"
+    spans_file.write_text(json.dumps([[0, 24000]]), encoding="utf-8")
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "torch.float32"  # type: ignore[attr-defined]
+    fake_qwen_tts = types.ModuleType("qwen_tts")
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen_tts)
+
+    nested_calls: list[int] = []
+
+    class _InnerModel:
+        def extract_speaker_embedding(self, wav: np.ndarray, sample_rate: int) -> np.ndarray:
+            assert wav.dtype == np.float32
+            assert wav.ndim == 1
+            assert wav.flags.c_contiguous
+            assert sample_rate == 24000
+            nested_calls.append(int(wav.shape[0]))
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    class _OuterNoAttr:
+        def __init__(self) -> None:
+            self.model = _InnerModel()
+
+    class _OuterNonCallableAttr:
+        extract_speaker_embedding = "not-callable"
+
+        def __init__(self) -> None:
+            self.model = _InnerModel()
+
+    class _WrapperFactory:
+        next_instance: Any = None
+
+        @classmethod
+        def from_pretrained(cls, model_name: str, *, device_map: str, dtype: object) -> Any:
+            del model_name, device_map, dtype
+            return cls.next_instance
+
+    fake_qwen_tts.Qwen3TTSModel = _WrapperFactory  # type: ignore[attr-defined]
+
+    # Case 1: outer lacks extract_speaker_embedding -> resolves qwen_model.model extractor
+    _WrapperFactory.next_instance = _OuterNoAttr()
+    res1 = speaker_embed_worker.extract_embeddings(audio_path, ref_path, [(0, 24000)])
+    assert res1["embedding_dim"] == 2
+    assert nested_calls == [24000, 24000]
+
+    # Case 2: outer has non-callable attr -> falls back to qwen_model.model extractor
+    nested_calls.clear()
+    _WrapperFactory.next_instance = _OuterNonCallableAttr()
+    res2 = speaker_embed_worker.extract_embeddings(audio_path, ref_path, [(0, 24000)])
+    assert res2["embedding_dim"] == 2
+    assert nested_calls == [24000, 24000]
+
+    # Case 3: neither outer nor inner exposes a callable extractor -> RuntimeError & exit code 1
+    _WrapperFactory.next_instance = types.SimpleNamespace(
+        extract_speaker_embedding=None,
+        model=types.SimpleNamespace(extract_speaker_embedding=None),
+    )
+    with pytest.raises(RuntimeError, match="extract_speaker_embedding"):
+        speaker_embed_worker.extract_embeddings(audio_path, ref_path, [(0, 24000)])
+
+    exit_code = speaker_embed_worker.main(
+        [
+            "--audio",
+            str(audio_path),
+            "--ref-audio",
+            str(ref_path),
+            "--spans-file",
+            str(spans_file),
+        ]
+    )
+    assert exit_code == 1
+    assert "extract_speaker_embedding" in capsys.readouterr().err
+
+
+def test_speaker_embed_worker_resampling_numpy_scipy_and_24k_passthrough(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qwen3_tts_ft.audio import resample_samples
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "torch.float32"  # type: ignore[attr-defined]
+
+    recorded_wavs: list[tuple[np.ndarray, int]] = []
+
+    class _FakeNestedModel:
+        def extract_speaker_embedding(self, wav: np.ndarray, sample_rate: int) -> np.ndarray:
+            assert wav.dtype == np.float32
+            assert wav.ndim == 1
+            assert wav.flags.c_contiguous
+            assert bool(np.all(np.isfinite(wav)))
+            recorded_wavs.append((wav.copy(), sample_rate))
+            return np.array([3.0, 4.0], dtype=np.float32)
+
+    class _FakeQwenWrapper:
+        @classmethod
+        def from_pretrained(cls, model_name: str, *, device_map: str, dtype: object) -> Any:
+            del cls, model_name, device_map, dtype
+            return types.SimpleNamespace(model=_FakeNestedModel())
+
+    fake_qwen_tts = types.ModuleType("qwen_tts")
+    fake_qwen_tts.Qwen3TTSModel = _FakeQwenWrapper  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "qwen_tts", fake_qwen_tts)
+
+    wav_16k = _speech_wave(1.0, 16000, freq_hz=220.0)
+    wav_48k = _speech_wave(1.0, 48000, freq_hz=330.0)
+    wav_24k = _speech_wave(1.0, 24000, freq_hz=260.0)
+
+    cand_16k = tmp_path / "cand_16k.wav"
+    ref_48k = tmp_path / "ref_48k.wav"
+    cand_48k = tmp_path / "cand_48k.wav"
+    ref_16k = tmp_path / "ref_16k.wav"
+    cand_24k = tmp_path / "cand_24k.wav"
+    ref_24k = tmp_path / "ref_24k.wav"
+
+    sf.write(cand_16k, wav_16k, 16000, subtype="FLOAT")
+    sf.write(ref_48k, wav_48k, 48000, subtype="FLOAT")
+    sf.write(cand_48k, wav_48k, 48000, subtype="FLOAT")
+    sf.write(ref_16k, wav_16k, 16000, subtype="FLOAT")
+    sf.write(cand_24k, wav_24k, 24000, subtype="FLOAT")
+    sf.write(ref_24k, wav_24k, 24000, subtype="FLOAT")
+
+    # 1. Pure-NumPy fallback when scipy is unavailable
+    monkeypatch.setitem(sys.modules, "scipy", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "scipy.signal", None)  # type: ignore[arg-type]
+
+    recorded_wavs.clear()
+    np_res = speaker_embed_worker.extract_embeddings(
+        cand_16k,
+        ref_48k,
+        [(1600, 14400)],
+    )
+    assert np_res["sample_rate"] == 16000
+    assert np_res["ref_sample_rate"] == 48000
+    assert np_res["spans"][0]["start_sample"] == 1600
+    assert np_res["spans"][0]["end_sample"] == 14400
+    assert [sr for _, sr in recorded_wavs] == [24000, 24000]
+
+    expected_ref = resample_samples(wav_48k.astype(np.float32), 48000, 24000).astype(np.float32)
+    expected_span = resample_samples(wav_16k[1600:14400].astype(np.float32), 16000, 24000).astype(
+        np.float32
+    )
+    assert np.allclose(recorded_wavs[0][0], expected_ref, atol=1e-6)
+    assert np.allclose(recorded_wavs[1][0], expected_span, atol=1e-6)
+
+    recorded_wavs.clear()
+    np_res_rev = speaker_embed_worker.extract_embeddings(
+        cand_48k,
+        ref_16k,
+        [(4800, 43200)],
+    )
+    assert np_res_rev["sample_rate"] == 48000
+    assert np_res_rev["ref_sample_rate"] == 16000
+    assert np_res_rev["spans"][0]["start_sample"] == 4800
+    assert np_res_rev["spans"][0]["end_sample"] == 43200
+    assert [sr for _, sr in recorded_wavs] == [24000, 24000]
+    expected_ref_16 = resample_samples(wav_16k.astype(np.float32), 16000, 24000).astype(np.float32)
+    expected_span_48 = resample_samples(
+        wav_48k[4800:43200].astype(np.float32), 48000, 24000
+    ).astype(np.float32)
+    assert np.allclose(recorded_wavs[0][0], expected_ref_16, atol=1e-6)
+    assert np.allclose(recorded_wavs[1][0], expected_span_48, atol=1e-6)
+
+    # 2. Monkeypatched scipy.signal.resample_poly verifies exact rational up/down factors
+    resample_poly_calls: list[tuple[int, int, int]] = []
+
+    def _fake_resample_poly(x: np.ndarray, up: int, down: int) -> np.ndarray:
+        resample_poly_calls.append((len(x), int(up), int(down)))
+        out_len = max(1, (len(x) * up + down - 1) // down)
+        return np.linspace(-0.2, 0.2, out_len, dtype=np.float64)
+
+    fake_scipy = types.ModuleType("scipy")
+    fake_scipy_signal = types.ModuleType("scipy.signal")
+    fake_scipy_signal.resample_poly = _fake_resample_poly  # type: ignore[attr-defined]
+    fake_scipy.signal = fake_scipy_signal  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "scipy", fake_scipy)
+    monkeypatch.setitem(sys.modules, "scipy.signal", fake_scipy_signal)
+
+    recorded_wavs.clear()
+    scipy_res = speaker_embed_worker.extract_embeddings(
+        cand_16k,
+        ref_48k,
+        [(0, 16000)],
+    )
+    assert scipy_res["sample_rate"] == 16000
+    assert scipy_res["ref_sample_rate"] == 48000
+    assert scipy_res["spans"][0]["start_sample"] == 0
+    assert scipy_res["spans"][0]["end_sample"] == 16000
+    assert resample_poly_calls == [(48000, 1, 2), (16000, 3, 2)]
+    assert [sr for _, sr in recorded_wavs] == [24000, 24000]
+    assert [len(w) for w, _ in recorded_wavs] == [24000, 24000]
+
+    # 3. 24 kHz pass-through skips resampling altogether
+    resample_poly_calls.clear()
+    recorded_wavs.clear()
+    pass_res = speaker_embed_worker.extract_embeddings(
+        cand_24k,
+        ref_24k,
+        [(1200, 22800)],
+    )
+    assert resample_poly_calls == []
+    assert pass_res["sample_rate"] == 24000
+    assert pass_res["ref_sample_rate"] == 24000
+    assert pass_res["spans"][0]["start_sample"] == 1200
+    assert pass_res["spans"][0]["end_sample"] == 22800
+    assert [sr for _, sr in recorded_wavs] == [24000, 24000]
+    assert np.allclose(recorded_wavs[0][0], wav_24k.astype(np.float32), atol=1e-6)
+    assert np.allclose(recorded_wavs[1][0], wav_24k[1200:22800].astype(np.float32), atol=1e-6)
 
 
 def test_extract_imports_no_forbidden_ml_modules() -> None:

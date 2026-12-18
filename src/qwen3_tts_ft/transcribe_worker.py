@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
+DEFAULT_WHISPER_PROCESSOR_REPO = "openai/whisper-large-v3-turbo"
+_WHISPER_REPO_SUFFIXES: tuple[str, ...] = ("-mlx", "-4bit", "-8bit", "-fp16", "-bf16", "-q4", "-q8")
 DEFAULT_LANGUAGE = "en"
 DEFAULT_ENGINE = "auto"
 SUPPORTED_ENGINES: tuple[str, ...] = ("auto", "mlx-audio", "mlx-whisper")
@@ -97,6 +99,32 @@ def _filter_kwargs_for_callable(
         kwargs["verbose"] = False
 
     return kwargs
+
+
+def _infer_whisper_processor_repo(model_name: str) -> str:
+    cleaned = model_name.strip().replace("\\", "/").rstrip("/")
+    leaf = cleaned.rsplit("/", 1)[-1]
+    stripped = leaf.lower()
+    while True:
+        matched = next(
+            (suffix for suffix in _WHISPER_REPO_SUFFIXES if stripped.endswith(suffix)),
+            None,
+        )
+        if matched is None:
+            break
+        stripped = stripped[: -len(matched)]
+    if stripped.startswith("whisper-") and stripped[len("whisper-") :].strip():
+        return f"openai/{stripped}"
+    return DEFAULT_WHISPER_PROCESSOR_REPO
+
+
+def _ensure_whisper_processor(asr_model: Any, model_name: str) -> None:
+    if not hasattr(asr_model, "_processor") or getattr(asr_model, "_processor", None) is not None:
+        return
+    processor_repo = _infer_whisper_processor_repo(model_name)
+    from transformers import WhisperProcessor
+
+    asr_model._processor = WhisperProcessor.from_pretrained(processor_repo)
 
 
 def _extract_transcript_text(result: Any) -> str:
@@ -185,6 +213,7 @@ def transcribe_files(
         if load_model_fn is not None:
             resolved_engine = "mlx-audio"
             asr_model = load_model_fn(cleaned_model)
+            _ensure_whisper_processor(asr_model, cleaned_model)
             gen_kwargs = _filter_kwargs_for_callable(
                 asr_model.generate,
                 language=cleaned_language,

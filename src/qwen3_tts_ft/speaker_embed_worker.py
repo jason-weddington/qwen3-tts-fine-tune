@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 DEFAULT_DEVICE = "cpu"
 DEFAULT_DTYPE = "float32"
+TARGET_SAMPLE_RATE = 24000
 _SUPPORTED_DTYPES: tuple[str, ...] = ("bfloat16", "float16", "float32")
 
 
@@ -127,6 +129,72 @@ def _read_mono_float32(path: Path, sf_mod: Any, np_mod: Any, label: str) -> tupl
     return np_mod.ascontiguousarray(arr, dtype=np_mod.float32), sr
 
 
+def _resolve_speaker_embedding_fn(qwen_model: Any) -> Any:
+    outer_fn = getattr(qwen_model, "extract_speaker_embedding", None)
+    if callable(outer_fn):
+        return outer_fn
+    inner_model = getattr(qwen_model, "model", None)
+    inner_fn = getattr(inner_model, "extract_speaker_embedding", None)
+    if callable(inner_fn):
+        return inner_fn
+    raise RuntimeError(
+        "Loaded Qwen3TTSModel exposes neither callable extract_speaker_embedding "
+        "nor callable model.extract_speaker_embedding"
+    )
+
+
+def _resample_to_24k_float32(samples: Any, orig_sr: int, np_mod: Any, label: str = "audio") -> Any:
+    src_sr = _require_strict_int(orig_sr, f"{label} sample_rate")
+    if src_sr <= 0:
+        raise ValueError(f"{label} sample_rate must be positive, got {src_sr}")
+
+    arr = np_mod.asarray(samples, dtype=np_mod.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"{label} audio must be 1D, got {arr.ndim}D")
+    if arr.size == 0:
+        raise ValueError(f"{label} audio is empty")
+    if not bool(np_mod.all(np_mod.isfinite(arr))):
+        raise ValueError(f"{label} audio contains non-finite samples")
+
+    if src_sr == TARGET_SAMPLE_RATE:
+        return np_mod.ascontiguousarray(arr, dtype=np_mod.float32)
+
+    try:
+        from scipy.signal import resample_poly as _resample_poly
+    except ImportError:
+        work = arr.astype(np_mod.float64, copy=True)
+        if src_sr > TARGET_SAMPLE_RATE and len(work) > 8:
+            num_taps = min(65, len(work) if len(work) % 2 == 1 else len(work) - 1)
+            if num_taps >= 5:
+                cutoff = 0.45 * (TARGET_SAMPLE_RATE / float(src_sr))
+                half = (num_taps - 1) // 2
+                n_idx = np_mod.arange(-half, half + 1, dtype=np_mod.float64)
+                kernel = np_mod.sinc(2.0 * cutoff * n_idx) * np_mod.hanning(num_taps)
+                kernel_sum = float(np_mod.sum(kernel))
+                if kernel_sum > 0.0:
+                    kernel /= kernel_sum
+                    padded = np_mod.pad(work, (half, half), mode="edge")
+                    work = np_mod.convolve(padded, kernel, mode="valid")
+
+        out_len = max(1, round(len(work) * (TARGET_SAMPLE_RATE / float(src_sr))))
+        src_positions = np_mod.arange(len(work), dtype=np_mod.float64)
+        dst_positions = np_mod.arange(out_len, dtype=np_mod.float64) * (
+            src_sr / float(TARGET_SAMPLE_RATE)
+        )
+        dst_positions = np_mod.clip(dst_positions, 0.0, float(max(0, len(work) - 1)))
+        resampled = np_mod.interp(dst_positions, src_positions, work)
+    else:
+        gcd = math.gcd(src_sr, TARGET_SAMPLE_RATE)
+        up = TARGET_SAMPLE_RATE // gcd
+        down = src_sr // gcd
+        resampled = _resample_poly(arr, up, down)
+
+    out = np_mod.ascontiguousarray(resampled, dtype=np_mod.float32)
+    if out.ndim != 1 or out.size == 0 or not bool(np_mod.all(np_mod.isfinite(out))):
+        raise ValueError(f"{label} resampled audio must be non-empty finite 1D float32")
+    return out
+
+
 def _to_l2_normalized_list(raw_embedding: Any, np_mod: Any, label: str) -> list[float]:
     vec_obj = raw_embedding
     if hasattr(vec_obj, "detach"):
@@ -213,6 +281,7 @@ def extract_embeddings(
             device_map=cleaned_device,
             dtype=torch_dtype,
         )
+        extract_speaker_embedding_fn = _resolve_speaker_embedding_fn(qwen_model)
 
         inference_ctx_factory = getattr(torch, "inference_mode", None) or getattr(
             torch, "no_grad", None
@@ -222,14 +291,16 @@ def extract_embeddings(
         )
 
         with inference_ctx:
-            raw_ref_emb = qwen_model.extract_speaker_embedding(ref_wav, ref_sr)
+            ref_wav_24k = _resample_to_24k_float32(ref_wav, ref_sr, np, "reference audio")
+            raw_ref_emb = extract_speaker_embedding_fn(ref_wav_24k, TARGET_SAMPLE_RATE)
             ref_embedding = _to_l2_normalized_list(raw_ref_emb, np, "reference")
             ref_dim = len(ref_embedding)
 
             span_records: list[dict[str, Any]] = []
             for index, (start_sample, end_sample) in enumerate(validated_spans):
                 chunk = np.ascontiguousarray(audio_wav[start_sample:end_sample], dtype=np.float32)
-                raw_span_emb = qwen_model.extract_speaker_embedding(chunk, audio_sr)
+                chunk_24k = _resample_to_24k_float32(chunk, audio_sr, np, f"span[{index}]")
+                raw_span_emb = extract_speaker_embedding_fn(chunk_24k, TARGET_SAMPLE_RATE)
                 span_embedding = _to_l2_normalized_list(raw_span_emb, np, f"span[{index}]")
                 if len(span_embedding) != ref_dim:
                     raise ValueError(

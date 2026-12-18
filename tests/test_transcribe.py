@@ -353,5 +353,149 @@ def test_transcribe_worker_auto_fallback_to_mlx_whisper_and_missing_both(
     assert capsys.readouterr().err != ""
 
 
+def test_infer_whisper_processor_repo_variants() -> None:
+    infer = transcribe_worker._infer_whisper_processor_repo
+    assert infer("mlx-community/whisper-large-v3-turbo") == "openai/whisper-large-v3-turbo"
+    assert infer("mlx-community/whisper-large-v3-mlx") == "openai/whisper-large-v3"
+    assert infer("mlx-community/whisper-large-v3-4bit") == "openai/whisper-large-v3"
+    assert infer("mlx-community/whisper-large-v3-8bit") == "openai/whisper-large-v3"
+    assert infer("mlx-community/whisper-medium-fp16") == "openai/whisper-medium"
+    assert infer("mlx-community/whisper-small-bf16") == "openai/whisper-small"
+    assert infer("mlx-community/whisper-base-q4") == "openai/whisper-base"
+    assert infer("mlx-community/whisper-tiny-q8") == "openai/whisper-tiny"
+    assert infer("mlx-community/whisper-large-v3-turbo-mlx-4bit") == "openai/whisper-large-v3-turbo"
+    assert infer("org/WHISPER-LARGE-V3-MLX-8BIT") == "openai/whisper-large-v3"
+    assert infer("/tmp/models/whisper-small.en-4bit/") == "openai/whisper-small.en"
+    assert infer("mlx-community/parakeet-tdt-0.6b-v2") == "openai/whisper-large-v3-turbo"
+    assert infer("mlx-community/whisper-mlx") == "openai/whisper-large-v3-turbo"
+    assert infer("mlx-community/whisper-") == "openai/whisper-large-v3-turbo"
+
+
+def test_transcribe_worker_mlx_audio_whisper_processor_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF")
+
+    processor_loads: list[str] = []
+
+    class _FakeWhisperProcessor:
+        @classmethod
+        def from_pretrained(cls, repo_id: str) -> object:
+            del cls
+            processor_loads.append(repo_id)
+            print("NOISY TRANSFORMERS STDOUT")
+            return {"processor_repo": repo_id}
+
+    class _FakeMlxWhisperModel:
+        def __init__(self) -> None:
+            self._processor: Any = None
+
+        def generate(self, audio_path: str, *, language: str = "en") -> dict[str, str]:
+            del audio_path, language
+            if self._processor is None:
+                raise ValueError("Processor not found")
+            return {"text": f"ok:{self._processor['processor_repo']}"}
+
+    models_created: list[_FakeMlxWhisperModel] = []
+
+    def _fake_load_model(model_id: str) -> _FakeMlxWhisperModel:
+        del model_id
+        model = _FakeMlxWhisperModel()
+        models_created.append(model)
+        return model
+
+    mlx_audio_mod = types.ModuleType("mlx_audio")
+    mlx_audio_stt = types.ModuleType("mlx_audio.stt")
+    mlx_audio_stt_utils = types.ModuleType("mlx_audio.stt.utils")
+    mlx_audio_stt_utils.load_model = _fake_load_model  # type: ignore[attr-defined]
+
+    transformers_mod = types.ModuleType("transformers")
+    transformers_mod.WhisperProcessor = _FakeWhisperProcessor  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "mlx_audio", mlx_audio_mod)
+    monkeypatch.setitem(sys.modules, "mlx_audio.stt", mlx_audio_stt)
+    monkeypatch.setitem(sys.modules, "mlx_audio.stt.utils", mlx_audio_stt_utils)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_mod)
+
+    cases = [
+        ("mlx-community/whisper-large-v3-turbo", "openai/whisper-large-v3-turbo"),
+        ("mlx-community/whisper-large-v3-mlx", "openai/whisper-large-v3"),
+        ("mlx-community/whisper-medium-4bit", "openai/whisper-medium"),
+        ("mlx-community/whisper-large-v3-turbo-mlx-4bit", "openai/whisper-large-v3-turbo"),
+        ("/local/cache/whisper-small-8bit/", "openai/whisper-small"),
+        ("mlx-community/distil-asr-custom", "openai/whisper-large-v3-turbo"),
+    ]
+
+    for model_id, expected_repo in cases:
+        processor_loads.clear()
+        models_created.clear()
+        exit_code = transcribe_worker.main(
+            ["--audio", str(wav), "--engine", "mlx-audio", "--model", model_id]
+        )
+        assert exit_code == 0
+        captured = capsys.readouterr()
+        assert "NOISY TRANSFORMERS STDOUT" in captured.err
+        payload = json.loads(captured.out)
+        assert processor_loads == [expected_repo]
+        assert models_created[0]._processor == {"processor_repo": expected_repo}
+        assert payload["transcripts"][str(wav)] == f"ok:{expected_repo}"
+
+
+def test_transcribe_worker_mlx_audio_leaves_initialized_or_absent_processor_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF")
+
+    sentinel_processor = object()
+
+    class _PreinitializedModel:
+        def __init__(self) -> None:
+            self._processor = sentinel_processor
+
+        def generate(self, audio_path: str, *, language: str = "en") -> dict[str, str]:
+            del audio_path, language
+            assert self._processor is sentinel_processor
+            return {"text": "preinit"}
+
+    class _NoProcessorAttrModel:
+        def generate(self, audio_path: str, *, language: str = "en") -> dict[str, str]:
+            del audio_path, language
+            return {"text": "no-attr"}
+
+    current_model: Any = None
+
+    mlx_audio_mod = types.ModuleType("mlx_audio")
+    mlx_audio_stt = types.ModuleType("mlx_audio.stt")
+    mlx_audio_stt_utils = types.ModuleType("mlx_audio.stt.utils")
+    mlx_audio_stt_utils.load_model = lambda _m: current_model  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "mlx_audio", mlx_audio_mod)
+    monkeypatch.setitem(sys.modules, "mlx_audio.stt", mlx_audio_stt)
+    monkeypatch.setitem(sys.modules, "mlx_audio.stt.utils", mlx_audio_stt_utils)
+    # Fail if transformers is imported
+    monkeypatch.setitem(sys.modules, "transformers", None)  # type: ignore[arg-type]
+
+    preinit_model = _PreinitializedModel()
+    current_model = preinit_model
+    res1 = transcribe_worker.transcribe_files(
+        [wav], model="mlx-community/whisper-large-v3-turbo", engine="mlx-audio"
+    )
+    assert res1["transcripts"][str(wav)] == "preinit"
+    assert preinit_model._processor is sentinel_processor
+
+    no_attr_model = _NoProcessorAttrModel()
+    current_model = no_attr_model
+    res2 = transcribe_worker.transcribe_files(
+        [wav], model="mlx-community/parakeet-tdt-0.6b-v2", engine="mlx-audio"
+    )
+    assert res2["transcripts"][str(wav)] == "no-attr"
+    assert not hasattr(no_attr_model, "_processor")
+
+
 def test_transcribe_imports_no_forbidden_ml_modules() -> None:
     assert _FORBIDDEN_ML_MODULES.isdisjoint(sys.modules)
