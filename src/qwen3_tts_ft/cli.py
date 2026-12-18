@@ -21,6 +21,21 @@ from qwen3_tts_ft import (
 from qwen3_tts_ft.audio import AudioError
 from qwen3_tts_ft.config import DEFAULT_SAMPLE_RATE
 from qwen3_tts_ft.curate import CurateConfig, CurationError, curate_dataset
+from qwen3_tts_ft.extract import (
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_HOP_SEC,
+    DEFAULT_MAX_DURATION_SEC,
+    DEFAULT_MIN_DURATION_SEC,
+    DEFAULT_MIN_MARGIN,
+    DEFAULT_MIN_SIMILARITY,
+    DEFAULT_TRIM_EDGE_SEC,
+    DEFAULT_WINDOW_SEC,
+    SUPPORTED_BACKENDS,
+    SUPPORTED_EMBED_DTYPES,
+    ExtractConfig,
+    ExtractionError,
+    extract_speaker,
+)
 from qwen3_tts_ft.mlx_export import (
     DEFAULT_SMOKE_PREFIX,
     DEFAULT_SMOKE_TEXT,
@@ -30,6 +45,15 @@ from qwen3_tts_ft.mlx_export import (
     parse_export_bits,
 )
 from qwen3_tts_ft.record import RecordConfig, RecordError, run_recording_session
+from qwen3_tts_ft.transcribe import (
+    DEFAULT_TRANSCRIBE_ENGINE,
+    DEFAULT_TRANSCRIBE_LANGUAGE,
+    DEFAULT_TRANSCRIBE_MODEL,
+    SUPPORTED_TRANSCRIBE_ENGINES,
+    TranscribeError,
+    transcribe_directory,
+    transcribe_file,
+)
 
 WAVE2_SUBCOMMANDS: tuple[str, ...] = ()
 
@@ -313,6 +337,106 @@ def _handle_export_mlx(args: argparse.Namespace) -> int:
 
     print(f"Exported MLX model to {report.output_dir} (report: {report.report_path})")
     print(report.voice_cli_command)
+    return 0
+
+
+def _handle_extract_speaker(args: argparse.Namespace) -> int:
+    try:
+        _, sample_rate = _resolve_voice_defaults(args.config, None, args.sample_rate)
+        runner: CommandRunner = (
+            args.runner if getattr(args, "runner", None) is not None else SubprocessRunner()
+        )
+        extract_cfg = ExtractConfig(
+            input_path=args.input_path,
+            output_dir=args.output_dir,
+            channel=args.channel,
+            stream_index=args.stream_index,
+            ref_voice=args.ref_voice,
+            sample_rate=sample_rate,
+            min_duration_sec=args.min_duration_sec,
+            max_duration_sec=args.max_duration_sec,
+            min_similarity=args.min_similarity,
+            min_margin=args.min_margin,
+            window_sec=args.window_sec,
+            hop_sec=args.hop_sec,
+            trim_edge_sec=args.trim_edge_sec,
+            edge_pad_sec=args.edge_pad_sec,
+            model=args.model,
+            backend=args.backend,
+            device=args.device,
+            dtype=args.dtype,
+            python_executable=args.python,
+            mps_venv=args.mps_venv,
+            cuda_venv=args.cuda_venv,
+            clip_prefix=args.clip_prefix,
+        )
+        result = extract_speaker(extract_cfg, runner=runner)
+    except (ConfigError, ExtractionError, AudioError, CommandExecutionError, OSError) as exc:
+        print(f"Error: extraction failed: {exc}", file=sys.stderr)
+        return 1
+
+    if result.clip_count == 0:
+        print(
+            f"Error: 0 clips survived extraction (see {result.report_path}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"Extracted {result.clip_count} clip(s) "
+        f"({result.total_duration_sec / 60.0:.2f} min) into {result.clips_dir} "
+        f"(report: {result.report_path})"
+    )
+    return 0
+
+
+def _handle_transcribe_mlx(args: argparse.Namespace) -> int:
+    if (args.input_dir is None) == (args.audio is None):
+        print(
+            "Error: specify exactly one of --input-dir or --audio.",
+            file=sys.stderr,
+        )
+        return 1
+
+    runner: CommandRunner = (
+        args.runner if getattr(args, "runner", None) is not None else SubprocessRunner()
+    )
+    try:
+        if args.audio is not None:
+            transcript = transcribe_file(
+                args.audio,
+                model=args.model,
+                engine=args.engine,
+                language=args.language,
+                prompt=args.prompt,
+                python_executable=args.python,
+                mlx_venv=args.mlx_venv,
+                runner=runner,
+            )
+            if transcript:
+                print(transcript)
+            return 0
+
+        result = transcribe_directory(
+            args.input_dir,
+            model=args.model,
+            engine=args.engine,
+            language=args.language,
+            prompt=args.prompt,
+            overwrite=args.overwrite,
+            python_executable=args.python,
+            mlx_venv=args.mlx_venv,
+            runner=runner,
+        )
+    except (TranscribeError, CommandExecutionError, OSError) as exc:
+        print(f"Error: transcription failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Transcribed {result.transcribed_count} file(s), "
+        f"skipped {result.skipped_count} existing, "
+        f"empty {result.empty_count} in {args.input_dir}"
+    )
     return 0
 
 
@@ -768,6 +892,219 @@ def build_parser() -> argparse.ArgumentParser:
         help="Python executable used to run mlx_audio modules (default: current interpreter).",
     )
     export_parser.set_defaults(handler=_handle_export_mlx)
+
+    extract_parser = subparsers.add_parser(
+        "extract-speaker",
+        help="Extract clean single-speaker WAV clips from a 1-on-1 meeting recording.",
+    )
+    extract_parser.add_argument(
+        "-i",
+        "--input",
+        dest="input_path",
+        type=Path,
+        required=True,
+        help="Path to the 1-on-1 meeting audio/video recording.",
+    )
+    extract_parser.add_argument(
+        "-o",
+        "--output-dir",
+        "--output",
+        dest="output_dir",
+        type=Path,
+        required=True,
+        help="Destination directory for extracted WAV clips and extraction_report.json.",
+    )
+    extract_parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional voice.toml supplying default sample_rate.",
+    )
+    extract_parser.add_argument(
+        "--channel",
+        type=str,
+        default=None,
+        help="Extract a dedicated channel ('left', 'right', or 0-based channel index).",
+    )
+    extract_parser.add_argument(
+        "--stream-index",
+        type=int,
+        default=None,
+        help="Optional 0-based audio stream index extracted via ffmpeg -map 0:a:<N>.",
+    )
+    extract_parser.add_argument(
+        "--ref-voice",
+        type=Path,
+        default=None,
+        help="Reference target-speaker WAV/FLAC for mixed single-track 1-on-1 isolation.",
+    )
+    extract_parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=None,
+        help="Target output WAV sample rate (24000 or 48000 Hz).",
+    )
+    extract_parser.add_argument(
+        "--min-duration-sec",
+        type=float,
+        default=DEFAULT_MIN_DURATION_SEC,
+        help=f"Minimum extracted clip duration in seconds (default: {DEFAULT_MIN_DURATION_SEC}).",
+    )
+    extract_parser.add_argument(
+        "--max-duration-sec",
+        type=float,
+        default=DEFAULT_MAX_DURATION_SEC,
+        help=f"Maximum extracted clip duration in seconds (default: {DEFAULT_MAX_DURATION_SEC}).",
+    )
+    extract_parser.add_argument(
+        "--min-similarity",
+        type=float,
+        default=DEFAULT_MIN_SIMILARITY,
+        help=f"Minimum cosine similarity to --ref-voice (default: {DEFAULT_MIN_SIMILARITY}).",
+    )
+    extract_parser.add_argument(
+        "--min-margin",
+        type=float,
+        default=DEFAULT_MIN_MARGIN,
+        help=f"Minimum target minus other-speaker cosine margin (default: {DEFAULT_MIN_MARGIN}).",
+    )
+    extract_parser.add_argument(
+        "--window-sec",
+        type=float,
+        default=DEFAULT_WINDOW_SEC,
+        help=f"Sliding embedding window length in seconds (default: {DEFAULT_WINDOW_SEC}).",
+    )
+    extract_parser.add_argument(
+        "--hop-sec",
+        type=float,
+        default=DEFAULT_HOP_SEC,
+        help=f"Sliding embedding window hop in seconds (default: {DEFAULT_HOP_SEC}).",
+    )
+    extract_parser.add_argument(
+        "--trim-edge-sec",
+        type=float,
+        default=DEFAULT_TRIM_EDGE_SEC,
+        help=(
+            "Seconds trimmed from target boundaries adjacent to rejected/other speech "
+            f"(default: {DEFAULT_TRIM_EDGE_SEC})."
+        ),
+    )
+    extract_parser.add_argument(
+        "--edge-pad-sec",
+        type=float,
+        default=0.08,
+        help="Padding kept around silence valleys when splitting long segments (default: 0.08).",
+    )
+    extract_parser.add_argument(
+        "--clip-prefix",
+        type=str,
+        default="clip",
+        help="Filename prefix for extracted WAV clips (default: clip).",
+    )
+    extract_parser.add_argument(
+        "--model",
+        type=str,
+        default=DEFAULT_EMBED_MODEL,
+        help=f"Qwen3-TTS speaker encoder model ID or path (default: {DEFAULT_EMBED_MODEL}).",
+    )
+    extract_parser.add_argument(
+        "--backend",
+        choices=sorted(SUPPORTED_BACKENDS),
+        default="auto",
+        help="Embedding worker backend: auto, mps, or cuda (default: auto).",
+    )
+    extract_parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Explicit PyTorch device passed to speaker_embed_worker.py.",
+    )
+    extract_parser.add_argument(
+        "--dtype",
+        choices=sorted(SUPPORTED_EMBED_DTYPES),
+        default="float32",
+        help="Torch dtype passed to speaker_embed_worker.py (default: float32).",
+    )
+    extract_parser.add_argument(
+        "--python",
+        type=str,
+        default=None,
+        help="Explicit Python executable for speaker_embed_worker.py.",
+    )
+    extract_parser.add_argument(
+        "--mps-venv",
+        type=Path,
+        default=None,
+        help="Path to Apple Silicon MPS virtual environment (default: MPS_VENV or .venv-mps).",
+    )
+    extract_parser.add_argument(
+        "--cuda-venv",
+        type=Path,
+        default=None,
+        help="Path to CUDA virtual environment (default: CUDA_VENV or .venv-cuda).",
+    )
+    extract_parser.set_defaults(handler=_handle_extract_speaker)
+
+    transcribe_parser = subparsers.add_parser(
+        "transcribe-mlx",
+        help="Offline Apple Silicon MLX transcription for clip folders or single WAV files.",
+    )
+    transcribe_parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=None,
+        help="Directory of .wav/.flac files to batch-transcribe into sibling .txt sidecars.",
+    )
+    transcribe_parser.add_argument(
+        "--audio",
+        type=Path,
+        default=None,
+        help="Single .wav/.flac file to transcribe to stdout (for --transcribe-cmd).",
+    )
+    transcribe_parser.add_argument(
+        "--model",
+        type=str,
+        default=DEFAULT_TRANSCRIBE_MODEL,
+        help=f"MLX ASR model ID or local path (default: {DEFAULT_TRANSCRIBE_MODEL}).",
+    )
+    transcribe_parser.add_argument(
+        "--engine",
+        choices=sorted(SUPPORTED_TRANSCRIBE_ENGINES),
+        default=DEFAULT_TRANSCRIBE_ENGINE,
+        help=f"MLX ASR backend engine (default: {DEFAULT_TRANSCRIBE_ENGINE}).",
+    )
+    transcribe_parser.add_argument(
+        "--language",
+        type=str,
+        default=DEFAULT_TRANSCRIBE_LANGUAGE,
+        help=f"Spoken language code (default: {DEFAULT_TRANSCRIBE_LANGUAGE}).",
+    )
+    transcribe_parser.add_argument(
+        "--prompt",
+        type=str,
+        default=None,
+        help="Optional initial prompt hint passed when supported by the backend.",
+    )
+    transcribe_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Re-transcribe files even when a non-empty sibling .txt sidecar already exists.",
+    )
+    transcribe_parser.add_argument(
+        "--python",
+        type=str,
+        default=None,
+        help="Explicit Python executable inside the MLX environment.",
+    )
+    transcribe_parser.add_argument(
+        "--mlx-venv",
+        type=Path,
+        default=None,
+        help="Path to the MLX virtual environment (default: MLX_VENV or current Python).",
+    )
+    transcribe_parser.set_defaults(handler=_handle_transcribe_mlx)
 
     stub_help: dict[str, str] = {}
     for name in WAVE2_SUBCOMMANDS:

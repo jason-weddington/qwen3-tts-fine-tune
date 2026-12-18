@@ -22,6 +22,8 @@ from qwen3_tts_ft import (
 )
 from qwen3_tts_ft.audio import write_pcm16_wav
 from qwen3_tts_ft.cli import WAVE2_SUBCOMMANDS, main
+from qwen3_tts_ft.curate import CommandTranscriber
+from qwen3_tts_ft.extract import EXTRACTION_REPORT_FILENAME
 from qwen3_tts_ft.mlx_export import EXPORT_REPORT_FILENAME, build_voice_cli_command
 from qwen3_tts_ft.record import CaptureBackendUnavailableError
 
@@ -948,3 +950,247 @@ def test_cli_export_mlx_failure_paths_return_nonzero_with_stderr(
     )
     assert code != 0
     assert "exit code 5" in capsys.readouterr().err
+
+
+def test_cli_extract_speaker_channel_and_mixed_modes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sr = 16000
+    t = np.arange(round(3.0 * sr), dtype=np.float64) / float(sr)
+    speech = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+    silence = np.zeros(round(0.3 * sr), dtype=np.float64)
+    left = np.concatenate([silence, speech, silence])
+    right = np.zeros_like(left)
+    stereo = np.column_stack([left, right])
+
+    meeting_wav = tmp_path / "meeting.wav"
+    soundfile.write(meeting_wav, stereo, sr, subtype="PCM_16")
+
+    out_channel = tmp_path / "out_channel"
+    exit_code = main(
+        [
+            "extract-speaker",
+            "--input",
+            str(meeting_wav),
+            "--output-dir",
+            str(out_channel),
+            "--channel",
+            "left",
+            "--sample-rate",
+            "24000",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "Extracted 1 clip(s)" in captured.out
+    assert (out_channel / EXTRACTION_REPORT_FILENAME).is_file()
+
+    # Zero surviving clips fails closed
+    empty_out = tmp_path / "out_empty"
+    zero_code = main(
+        [
+            "extract-speaker",
+            "--input",
+            str(meeting_wav),
+            "--output-dir",
+            str(empty_out),
+            "--channel",
+            "right",
+        ]
+    )
+    assert zero_code == 1
+    assert "0 clips" in capsys.readouterr().err
+
+    # Mixed mode via injected fake runner
+    mono_wav = tmp_path / "mixed.wav"
+    ref_wav = tmp_path / "ref.wav"
+    soundfile.write(mono_wav, left, sr, subtype="PCM_16")
+    soundfile.write(ref_wav, speech, sr, subtype="PCM_16")
+
+    class _FakeEmbedRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        def run(
+            self,
+            args: Sequence[str],
+            *,
+            cwd: str | os.PathLike[str] | None = None,
+            env: Mapping[str, str] | None = None,
+            check: bool = True,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            del cwd, env, check, timeout
+            argv = tuple(args)
+            self.calls.append(argv)
+            spans_path = Path(argv[argv.index("--spans-file") + 1])
+            spans = json.loads(spans_path.read_text(encoding="utf-8"))["spans"]
+            payload = {
+                "ref_embedding": [1.0, 0.0],
+                "spans": [
+                    {"start_sample": s, "end_sample": e, "embedding": [1.0, 0.0]} for s, e in spans
+                ],
+            }
+            return CommandResult(args=argv, returncode=0, stdout=json.dumps(payload), stderr="")
+
+    embed_runner = _FakeEmbedRunner()
+    out_mixed = tmp_path / "out_mixed"
+    mixed_code = main(
+        [
+            "extract-speaker",
+            "--input",
+            str(mono_wav),
+            "--output-dir",
+            str(out_mixed),
+            "--ref-voice",
+            str(ref_wav),
+            "--python",
+            "/fake/mps/python",
+            "--backend",
+            "mps",
+        ],
+        runner=embed_runner,
+    )
+    assert mixed_code == 0
+    assert len(embed_runner.calls) == 1
+    assert embed_runner.calls[0][0] == "/fake/mps/python"
+    assert "Extracted 1 clip(s)" in capsys.readouterr().out
+
+    # Mutually exclusive flags fail closed
+    bad_code = main(
+        [
+            "extract-speaker",
+            "--input",
+            str(meeting_wav),
+            "--output-dir",
+            str(tmp_path / "bad_flags"),
+            "--channel",
+            "left",
+            "--ref-voice",
+            str(ref_wav),
+        ]
+    )
+    assert bad_code == 1
+    assert capsys.readouterr().err != ""
+
+
+def test_cli_transcribe_mlx_batch_and_single_audio_stdout_contract(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    clip1 = clips_dir / "clip_0001.wav"
+    clip2 = clips_dir / "clip_0002.wav"
+    soundfile.write(clip1, _clean_audio(2.5), 24000, subtype="PCM_16")
+    soundfile.write(clip2, _clean_audio(2.5), 24000, subtype="PCM_16")
+
+    class _FakeTranscribeRunner:
+        def __init__(self, *, fail_exit: int = 0) -> None:
+            self.fail_exit = fail_exit
+            self.calls: list[tuple[str, ...]] = []
+
+        def run(
+            self,
+            args: Sequence[str],
+            *,
+            cwd: str | os.PathLike[str] | None = None,
+            env: Mapping[str, str] | None = None,
+            check: bool = True,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            del cwd, env, timeout
+            argv = tuple(args)
+            self.calls.append(argv)
+            if self.fail_exit != 0:
+                res = CommandResult(
+                    args=argv, returncode=self.fail_exit, stdout="", stderr="asr err"
+                )
+                if check:
+                    raise CommandExecutionError(res)
+                return res
+            if "--files-json" in argv:
+                files_json = Path(argv[argv.index("--files-json") + 1])
+                files = json.loads(files_json.read_text(encoding="utf-8"))["files"]
+                payload = {
+                    "engine": "mlx-audio",
+                    "transcripts": {path: f"Batch {Path(path).stem}." for path in files},
+                }
+            else:
+                audio_path = argv[argv.index("--audio") + 1]
+                payload = {
+                    "engine": "mlx-audio",
+                    "transcripts": {audio_path: "Clean single utterance."},
+                }
+            return CommandResult(args=argv, returncode=0, stdout=json.dumps(payload), stderr="")
+
+    batch_runner = _FakeTranscribeRunner()
+    batch_code = main(
+        [
+            "transcribe-mlx",
+            "--input-dir",
+            str(clips_dir),
+            "--python",
+            "/fake/mlx/python",
+        ],
+        runner=batch_runner,
+    )
+    assert batch_code == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "Transcribed 2 file(s)" in captured.out
+    assert (clips_dir / "clip_0001.txt").read_text(encoding="utf-8") == "Batch clip_0001.\n"
+
+    # Single-file --audio prints ONLY the transcript to stdout (curate --transcribe-cmd).
+    single_runner = _FakeTranscribeRunner()
+    single_code = main(
+        ["transcribe-mlx", "--audio", str(clip1), "--python", "/fake/mlx/python"],
+        runner=single_runner,
+    )
+    assert single_code == 0
+    single_captured = capsys.readouterr()
+    assert single_captured.err == ""
+    assert single_captured.out == "Clean single utterance.\n"
+
+    # Verify CommandTranscriber round-trip using a runner that dispatches into CLI main
+    class _CliDispatchRunner:
+        def run(
+            self,
+            args: Sequence[str],
+            *,
+            cwd: str | os.PathLike[str] | None = None,
+            env: Mapping[str, str] | None = None,
+            check: bool = True,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            del cwd, env, check, timeout
+            argv = tuple(args)
+            assert argv[0] == "qwen3-tts-ft"
+            code = main(list(argv[1:]), runner=_FakeTranscribeRunner())
+            out = capsys.readouterr()
+            return CommandResult(args=argv, returncode=code, stdout=out.out, stderr=out.err)
+
+    transcriber = CommandTranscriber(
+        "qwen3-tts-ft transcribe-mlx --audio {audio}",
+        runner=_CliDispatchRunner(),
+    )
+    assert transcriber.transcribe(clip1) == "Clean single utterance."
+
+    # Flag validation and worker failure paths
+    assert main(["transcribe-mlx"]) == 1
+    assert capsys.readouterr().err != ""
+
+    assert main(["transcribe-mlx", "--input-dir", str(clips_dir), "--audio", str(clip1)]) == 1
+    assert capsys.readouterr().err != ""
+
+    fail_code = main(
+        ["transcribe-mlx", "--audio", str(clip1)],
+        runner=_FakeTranscribeRunner(fail_exit=3),
+    )
+    assert fail_code == 1
+    assert "asr err" in capsys.readouterr().err
+
+
+def test_cli_does_not_import_forbidden_ml_modules() -> None:
+    forbidden = {"torch", "qwen_tts", "mlx", "mlx_audio", "mlx_whisper"}
+    assert forbidden.isdisjoint(sys.modules)
