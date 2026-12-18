@@ -26,7 +26,7 @@ SPEAKER_EMBED_WORKER_PATH = Path(__file__).resolve().with_name("speaker_embed_wo
 DEFAULT_MPS_VENV = Path(".venv-mps")
 DEFAULT_CUDA_VENV = Path(".venv-cuda")
 DEFAULT_EMBED_MODEL = DEFAULT_BASE_MODEL
-DEFAULT_MIN_SIMILARITY = 0.972
+DEFAULT_MIN_SIMILARITY = 0.955
 DEFAULT_MIN_MARGIN = 0.020
 DEFAULT_WINDOW_SEC = 1.5
 DEFAULT_HOP_SEC = 0.75
@@ -1081,13 +1081,14 @@ def _extract_mixed_candidates(
     other_centroid_estimated = False
     if below_indices:
         other_centroid_estimated = True
-        mean_vec = np.mean([span_vecs[idx] for idx in below_indices], axis=0, dtype=np.float64)
+        below_sorted = sorted(below_indices, key=lambda idx: sim_targets[idx])
+        pure_other_indices = below_sorted[: max(1, len(below_sorted) // 2)]
+        mean_vec = np.mean([span_vecs[idx] for idx in pure_other_indices], axis=0, dtype=np.float64)
         norm = float(np.linalg.norm(mean_vec))
         if math.isfinite(norm) and norm > 1e-12:
             other_centroid = mean_vec / norm
         else:
-            lowest_idx = min(below_indices, key=lambda idx: sim_targets[idx])
-            other_centroid = span_vecs[lowest_idx]
+            other_centroid = span_vecs[below_sorted[0]]
 
     window_evals: list[_WindowEval] = []
     for idx, (region_idx, w_start, w_end) in enumerate(window_meta):

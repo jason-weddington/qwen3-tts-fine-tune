@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import types
 from collections.abc import Sequence
@@ -14,7 +15,10 @@ import pytest
 import soundfile as sf
 
 from qwen3_tts_ft import speaker_embed_worker
+from qwen3_tts_ft.cli import build_parser
 from qwen3_tts_ft.extract import (
+    DEFAULT_MIN_MARGIN,
+    DEFAULT_MIN_SIMILARITY,
     EXTRACTION_REPORT_FILENAME,
     EmbeddingBatch,
     ExtractConfig,
@@ -308,7 +312,7 @@ def test_mixed_isolation_filters_other_and_overlap_and_trims_edges(tmp_path: Pat
     # Unit vectors in R^3 where cos(target, other) = 0.93:
     # target = [1, 0, 0]
     # other  = [0.93, sqrt(1 - 0.93^2), 0]
-    # 50/50 overlap = normalize(target + other) -> sim_target ~= 0.9823 >= 0.972,
+    # 50/50 overlap = normalize(target + other) -> sim_target ~= 0.9823 >= 0.955,
     # BUT sim_target - sim_other = 0.0 < 0.020!
     target_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
     other_vec = np.array([0.93, float(np.sqrt(1.0 - 0.93**2)), 0.0], dtype=np.float64)
@@ -413,6 +417,255 @@ def test_mixed_isolation_target_only_skips_other_centroid(tmp_path: Path) -> Non
     assert kept[0].trimmed_right_sec == 0.0
     assert kept[0].sim_other is None
     assert kept[0].margin is None
+
+
+def test_mixed_isolation_default_threshold_accepts_aac_window_range(tmp_path: Path) -> None:
+    assert DEFAULT_MIN_SIMILARITY == 0.955
+    assert DEFAULT_MIN_MARGIN == 0.020
+
+    sr = 16000
+    mixed = np.concatenate(
+        [
+            _speech_wave(3.5, sr, freq_hz=210.0, amp=0.30),
+            _silence_wave(1.0, sr),
+            _speech_wave(3.5, sr, freq_hz=390.0, amp=0.30),
+            _silence_wave(0.3, sr),
+        ]
+    )
+    input_wav = tmp_path / "aac_like_mixed.wav"
+    ref_wav = tmp_path / "ref.wav"
+    sf.write(input_wav, mixed, sr, subtype="PCM_16")
+    sf.write(ref_wav, _speech_wave(2.5, sr, freq_hz=210.0, amp=0.30), sr, subtype="PCM_16")
+
+    cfg = ExtractConfig(
+        input_path=input_wav,
+        output_dir=tmp_path / "out_aac_range",
+        ref_voice=ref_wav,
+    )
+    assert cfg.min_similarity == 0.955
+    assert cfg.min_margin == 0.020
+
+    args = build_parser().parse_args(
+        [
+            "extract-speaker",
+            "--input",
+            str(input_wav),
+            "--output-dir",
+            str(cfg.output_dir),
+            "--ref-voice",
+            str(ref_wav),
+        ]
+    )
+    assert args.min_similarity == 0.955
+    assert args.min_margin == 0.020
+
+    ref_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    target_sims = (0.960, 0.965, 0.970)
+    other_sims = (0.920, 0.925, 0.930)
+
+    class _AacWindowEmbedder:
+        def embed_spans(
+            self,
+            audio_path: Path,
+            ref_audio_path: Path,
+            spans: Sequence[tuple[int, int]],
+        ) -> EmbeddingBatch:
+            del audio_path, ref_audio_path
+            embs: list[np.ndarray] = []
+            t_idx = 0
+            o_idx = 0
+            for start_s, end_s in spans:
+                mid_sec = 0.5 * (start_s + end_s) / sr
+                if mid_sec < 4.0:
+                    sim = target_sims[t_idx % len(target_sims)]
+                    t_idx += 1
+                    embs.append(np.array([sim, 0.0, math.sqrt(1.0 - sim**2)], dtype=np.float64))
+                else:
+                    sim = other_sims[o_idx % len(other_sims)]
+                    o_idx += 1
+                    embs.append(np.array([sim, math.sqrt(1.0 - sim**2), 0.0], dtype=np.float64))
+            return EmbeddingBatch(ref_embedding=ref_vec, span_embeddings=tuple(embs))
+
+    res = extract_speaker(cfg, embedder=_AacWindowEmbedder())
+    assert res.other_centroid_estimated is True
+    assert res.clip_count == 1
+
+    kept_segs = [seg for seg in res.segments if seg.kept]
+    assert len(kept_segs) == 1
+    assert kept_segs[0].end_sec <= 3.6
+    assert kept_segs[0].sim_target is not None
+    assert 0.960 <= kept_segs[0].sim_target <= 0.970
+    assert kept_segs[0].margin is not None
+    assert kept_segs[0].margin >= 0.020
+
+    rejected_segs = [seg for seg in res.segments if not seg.kept]
+    assert rejected_segs
+    assert all(seg.skip_reason == "low_similarity" for seg in rejected_segs)
+    assert res.skip_counts.get("low_similarity", 0) == len(rejected_segs)
+    assert res.skip_counts.get("low_margin", 0) == 0
+
+
+def test_mixed_isolation_other_centroid_excludes_borderline_upper_half(tmp_path: Path) -> None:
+    sr = 16000
+    mixed = np.concatenate(
+        [
+            _speech_wave(3.5, sr, freq_hz=210.0, amp=0.30),
+            _silence_wave(1.0, sr),
+            _speech_wave(6.0, sr, freq_hz=390.0, amp=0.30),
+            _silence_wave(0.3, sr),
+        ]
+    )
+    input_wav = tmp_path / "borderline_mixed.wav"
+    ref_wav = tmp_path / "ref.wav"
+    sf.write(input_wav, mixed, sr, subtype="PCM_16")
+    sf.write(ref_wav, _speech_wave(2.5, sr, freq_hz=210.0, amp=0.30), sr, subtype="PCM_16")
+
+    ref_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    target_vec = np.array([0.965, 0.0, math.sqrt(1.0 - 0.965**2)], dtype=np.float64)
+    borderline_vec = np.array([0.952, 0.0, math.sqrt(1.0 - 0.952**2)], dtype=np.float64)
+    pure_a = np.array([0.900, math.sqrt(1.0 - 0.900**2), 0.0], dtype=np.float64)
+    pure_b = np.array([0.920, math.sqrt(1.0 - 0.920**2), 0.0], dtype=np.float64)
+
+    class _BorderlineEmbedder:
+        def __init__(self) -> None:
+            self.pure_vecs: list[np.ndarray] = []
+            self.all_below_vecs: list[np.ndarray] = []
+            self.below_count = 0
+            self.half = 0
+
+        def embed_spans(
+            self,
+            audio_path: Path,
+            ref_audio_path: Path,
+            spans: Sequence[tuple[int, int]],
+        ) -> EmbeddingBatch:
+            del audio_path, ref_audio_path
+            below_indices = [idx for idx, (s, e) in enumerate(spans) if (0.5 * (s + e) / sr) >= 4.0]
+            n = len(below_indices)
+            half = max(1, n // 2)
+            self.below_count = n
+            self.half = half
+
+            assigned: dict[int, np.ndarray] = {}
+            pure_a_count = half // 2
+            for pos, span_idx in enumerate(below_indices):
+                if pos < n - half:
+                    vec = borderline_vec
+                elif pos < (n - half) + pure_a_count:
+                    vec = pure_a
+                    self.pure_vecs.append(vec)
+                else:
+                    vec = pure_b
+                    self.pure_vecs.append(vec)
+                assigned[span_idx] = vec
+                self.all_below_vecs.append(vec)
+
+            embs = [assigned.get(idx, target_vec) for idx in range(len(spans))]
+            return EmbeddingBatch(ref_embedding=ref_vec, span_embeddings=tuple(embs))
+
+    embedder = _BorderlineEmbedder()
+    cfg = ExtractConfig(
+        input_path=input_wav,
+        output_dir=tmp_path / "out_borderline",
+        ref_voice=ref_wav,
+    )
+    res = extract_speaker(cfg, embedder=embedder)
+
+    assert embedder.below_count >= 4
+    assert embedder.half >= 2
+
+    pure_mean = np.mean(embedder.pure_vecs, axis=0, dtype=np.float64)
+    expected_centroid = pure_mean / float(np.linalg.norm(pure_mean))
+    expected_sim_other = float(np.dot(target_vec, expected_centroid))
+    expected_margin = 0.965 - expected_sim_other
+
+    polluted_mean = np.mean(embedder.all_below_vecs, axis=0, dtype=np.float64)
+    polluted_centroid = polluted_mean / float(np.linalg.norm(polluted_mean))
+    polluted_margin = 0.965 - float(np.dot(target_vec, polluted_centroid))
+    assert polluted_margin < DEFAULT_MIN_MARGIN
+
+    assert res.other_centroid_estimated is True
+    assert res.clip_count == 1
+    kept = [seg for seg in res.segments if seg.kept]
+    assert len(kept) == 1
+    assert kept[0].sim_target == pytest.approx(0.965, abs=1e-6)
+    assert kept[0].sim_other == pytest.approx(expected_sim_other, abs=1e-6)
+    assert kept[0].margin == pytest.approx(expected_margin, abs=1e-6)
+
+
+def test_mixed_isolation_other_centroid_zero_norm_fallback(tmp_path: Path) -> None:
+    sr = 16000
+    mixed = np.concatenate(
+        [
+            _speech_wave(3.0, sr, freq_hz=210.0, amp=0.30),
+            _silence_wave(1.0, sr),
+            _speech_wave(5.0, sr, freq_hz=390.0, amp=0.30),
+            _silence_wave(0.3, sr),
+        ]
+    )
+    input_wav = tmp_path / "zero_norm_mixed.wav"
+    ref_wav = tmp_path / "ref.wav"
+    sf.write(input_wav, mixed, sr, subtype="PCM_16")
+    sf.write(ref_wav, _speech_wave(2.5, sr, freq_hz=210.0, amp=0.30), sr, subtype="PCM_16")
+
+    ref_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    target_vec = np.array([0.98, math.sqrt(1.0 - 0.98**2), 0.0], dtype=np.float64)
+    upper_below_vec = np.array([0.5, 0.0, math.sqrt(1.0 - 0.5**2)], dtype=np.float64)
+
+    class _ZeroNormEmbedder:
+        def __init__(self) -> None:
+            self.half = 0
+            self.lowest_half_vecs: list[np.ndarray] = []
+
+        def embed_spans(
+            self,
+            audio_path: Path,
+            ref_audio_path: Path,
+            spans: Sequence[tuple[int, int]],
+        ) -> EmbeddingBatch:
+            del audio_path, ref_audio_path
+            below_indices = [idx for idx, (s, e) in enumerate(spans) if (0.5 * (s + e) / sr) >= 3.5]
+            n = len(below_indices)
+            half = max(1, n // 2)
+            self.half = half
+
+            assigned: dict[int, np.ndarray] = {}
+            for pos, span_idx in enumerate(below_indices):
+                if pos < half:
+                    angle = 2.0 * math.pi * pos / half
+                    vec = np.array([0.0, math.cos(angle), math.sin(angle)], dtype=np.float64)
+                    self.lowest_half_vecs.append(vec)
+                else:
+                    vec = upper_below_vec
+                assigned[span_idx] = vec
+
+            embs = [assigned.get(idx, target_vec) for idx in range(len(spans))]
+            return EmbeddingBatch(ref_embedding=ref_vec, span_embeddings=tuple(embs))
+
+    embedder = _ZeroNormEmbedder()
+    cfg = ExtractConfig(
+        input_path=input_wav,
+        output_dir=tmp_path / "out_zero_norm",
+        ref_voice=ref_wav,
+    )
+    res = extract_speaker(cfg, embedder=embedder)
+
+    assert embedder.half >= 2
+    lowest_half_mean = np.mean(embedder.lowest_half_vecs, axis=0, dtype=np.float64)
+    assert float(np.linalg.norm(lowest_half_mean)) <= 1e-12
+
+    expected_sim_other = math.sqrt(1.0 - 0.98**2)
+    expected_margin = 0.98 - expected_sim_other
+
+    assert res.other_centroid_estimated is True
+    assert res.clip_count == 1
+    kept = [seg for seg in res.segments if seg.kept]
+    assert len(kept) == 1
+    assert kept[0].sim_other == pytest.approx(expected_sim_other, abs=1e-6)
+    assert kept[0].margin == pytest.approx(expected_margin, abs=1e-6)
+    for seg in res.segments:
+        assert seg.sim_other is not None and math.isfinite(seg.sim_other)
+        assert seg.margin is not None and math.isfinite(seg.margin)
 
 
 def test_resolve_embed_runtime_and_subprocess_embedder(tmp_path: Path) -> None:
